@@ -80,7 +80,7 @@ fn invalid_regex_exits_two_before_output() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(
         stderr,
-        "minigrep: invalid pattern \"(\": unclosed group\n",
+        "minigrep: invalid pattern \"(\": unclosed group; close every ( with ) (escape a literal parenthesis, or use -F)\n",
         "{stderr}"
     );
 }
@@ -95,7 +95,7 @@ fn foo_open_paren_diagnostic_is_exact() {
     assert!(out.stdout.is_empty());
     assert_eq!(
         out.stderr,
-        b"minigrep: invalid pattern \"foo(\": unclosed group\n".as_ref(),
+        b"minigrep: invalid pattern \"foo(\": unclosed group; close every ( with ) (escape a literal parenthesis, or use -F)\n".as_ref(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -662,7 +662,7 @@ fn invalid_pattern_and_usage_errors_do_not_wait_for_stdin() {
     let out = run_stdin(&["("], b"x\n");
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
-    assert_eq!(String::from_utf8(out.stderr).unwrap(), "minigrep: invalid pattern \"(\": unclosed group\n");
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "minigrep: invalid pattern \"(\": unclosed group; close every ( with ) (escape a literal parenthesis, or use -F)\n");
 }
 
 #[cfg(unix)]
@@ -985,6 +985,12 @@ fn help_states_regex_limits_and_exit_codes() {
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("backreferences"), "{stdout}");
+    // The syntax summary agrees with DESIGN: regex not glob, -F literal, and
+    // -i is simple case folding, not full caseless matching.
+    assert!(stdout.contains("PATTERN is Rust regex syntax, not a glob; use -F to match it literally."), "{stdout}");
+    assert!(stdout.contains("simple case folding, not full caseless matching"), "{stdout}");
+    assert!(stdout.contains("Case-insensitive matching (simple case folding)"), "{stdout}");
+    assert!(!stdout.contains("Unicode-aware"), "{stdout}");
     assert!(stdout.contains("Exit codes:"), "{stdout}");
     assert!(stdout.contains("binary file matches"), "{stdout}");
     // Stdin contract is documented, not just implemented.

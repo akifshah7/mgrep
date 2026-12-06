@@ -15,7 +15,7 @@ up (`-l/--files-with-matches` names inputs that have a selection). There is no r
 do not yet imply the Stage 2 skip-list contract). Several Stage 0 items were settled
 for this slice at the owner's request; those decisions are marked below and in
 FEATURES.md. Skip-list escape hatches, Windows hidden behavior, and the predicates
-dev-dependency remain open.
+dev-dependency remain open. The pattern-syntax contract is settled (2026-12-06, at the owner's request); it documents the existing regex-crate behavior and changes no implementation. Settling the contract is not a claim that every clause has real-binary coverage.
 
 Environment constraints that shape every choice:
 
@@ -35,8 +35,7 @@ These are settled unless explicitly reopened:
 1. Traversal uses `walkdir` plus a small, documented skip list. We do not use
    the `ignore` crate for v1.
 2. The skip list is: skip hidden entries, and skip directories named `target`.
-3. Matching is byte-oriented everywhere, with one regex semantics for all
-   files: Unicode mode enabled. We do not switch semantics per file.
+3. Matching is byte-oriented everywhere: one compiled regex is used for all files, with Unicode mode as its builder default. We never switch semantics per file; an inline flag in PATTERN is the user's own uniform override (see the Pattern syntax contract).
 4. `clap` is used for argument parsing and lives only in the binary.
 5. Errors are typed. No `anyhow` in the search path, and by current decision no
    `anyhow` dependency at all.
@@ -44,6 +43,9 @@ These are settled unless explicitly reopened:
 7. The exit-code contract below is confirmed as written.
 8. The path-prefix rule below is confirmed as written.
 9. The module split in the architecture section is approved.
+10. Pattern syntax is the Rust `regex` crate's syntax under the documented builder
+    defaults: not a glob language, not PCRE, and inline flags are allowed as the
+    user's own override. The Pattern syntax contract section is settled.
 
 Everything else below is either a working proposal from the design discussion or
 explicitly listed as open. Sections now marked confirmed are settled; the rest
@@ -63,7 +65,7 @@ minigrep [OPTIONS] -e PATTERN [PATH...]
 ```
 
 - Default matching is Rust `regex` syntax. `-F` treats the pattern as a fixed
-  string; `-i` is case-insensitive; `-v` inverts selection; `-n` prints line
+  string; `-i` is case-insensitive with simple case folding; `-v` inverts selection; `-n` prints line
   numbers. `-e/--regexp` exists so patterns beginning with `-` are usable.
 - `-c/--count` reports counts, not lines (see Count mode).
 - `-H/--with-filename` and `-h/--no-filename` force prefixes on/off in lines and count modes
@@ -129,28 +131,105 @@ per-line String allocation, and keeps output faithful.
 
 ### One regex semantics for all files
 
-Use `regex::bytes::Regex` built with Unicode mode enabled (the default; we will
-set it explicitly). The same compiled regex is used for every file. We never
-sniff a file and switch to `(?-u)`, because that would change `.`, `\w`, `\d`,
-`\s`, and `\b` from Unicode-aware to ASCII/byte behavior per file and make
-results depend on which file happened to contain which bytes.
+Build one `regex::bytes::Regex` per run with `RegexBuilder`: Unicode mode is
+enabled explicitly and `case_insensitive` is set from `-i`. Those are the
+builder defaults, not a separate minigrep grammar and not a promise that PATTERN
+cannot override them (see the Pattern syntax contract). The same compiled regex,
+including whatever inline flags it contains, is used unchanged for every file and
+every line. We never sniff a file and switch to `(?-u)`, because that would
+change `.`, `\w`, `\d`, `\s`, and `\b` from Unicode-aware to ASCII/byte behavior
+per file and make results depend on which file happened to contain which bytes.
+A `(?-u)` written by the user in PATTERN is not that: it is part of the one
+regex and applies uniformly to every input.
 
-Consequences to document for users:
+### Pattern syntax contract (settled 2026-12-06 at the owner's request)
 
-- On valid UTF-8, behavior is effectively that of the normal `&str` API: `.`
-  matches a Unicode scalar value, character classes are Unicode-aware.
-- On invalid UTF-8, Unicode-mode matching does not match invalid sequences with
-  `.` or Unicode classes; ASCII literals can still match. This is acceptable
-  because binary files are handled by the binary policy below, and text files
-  with a few bad bytes remain searchable for ordinary patterns.
-- `-F` is implemented as `regex::escape(pattern)` before building the regex, so
-  metacharacters are literal. The CLI pattern itself must be valid UTF-8 (validated
-  for positional operands by the CLI; usage error otherwise); matching its UTF-8 bytes
-  against raw line bytes is the defined behavior.
-- `-i` is `RegexBuilder::case_insensitive(true)` (Unicode-aware).
+PATTERN is Rust `regex` syntax, as accepted by the `regex`/`regex-syntax` crates
+resolved in `Cargo.lock`, compiled as above. The crates are the authority for
+what syntax is accepted, its precedence, and its compile limits; minigrep does
+not implement a second grammar, and a dependency upgrade can change those details
+and must be re-checked. `-F` is the one exception: it applies
+`regex::escape(pattern)` before compiling, so every metacharacter, including
+flags and groups, is literal (the diagnostic still names the original PATTERN).
+The CLI pattern itself must be valid UTF-8 (validated for positional operands by
+the CLI; usage error otherwise); matching its UTF-8 bytes against raw line bytes
+is the defined behavior. This is not a glob language and not PCRE: `*.txt` is not
+“any name ending in .txt” (it is an invalid regex), `foo.txt`’s dot is a regex
+wildcard rather than a literal dot, and `?` is a regex quantifier, not a
+one-character glob. `regex` is linear-time and rejects backreferences and
+look-around; `--help`/docs should say so rather than imply otherwise. Invalid
+patterns get the guidance table under Pattern errors (leading `*`/`?` with no preceding
+expression gets the regex-not-glob hint); valid glob-looking patterns still just compile.
+
+Matching is a boolean unanchored search of one line’s `text` at a time: a line
+is selected iff the regex finds at least one match in it (then `-v` inverts that
+selection in the search layer). It is not a whole-line match unless the pattern
+anchors itself, and minigrep never asks for or reports captures, match offsets,
+or the matched substring. Consequences:
+
+- **Anchors are per line.** `^` and `$` are the start and end of that line’s
+  `text` (after the line-handling rules below), like `\A` and `\z` here; they
+  never look at neighboring lines, and `(?m)` is redundant because `text`
+  contains no newline. A pattern containing `\n` therefore never matches, and no
+  flag makes dot or an anchor cross a line boundary. CR is ordinary text except
+  for the one trailing CR stripped with CRLF: `foo$` matches text `foo` from raw
+  `foo\r\n`, but not text `foo\r` from raw `foo\r\r\n` or from a final
+  unterminated `foo\r`. Anchor-only patterns need no special case: `^`, `$`, and
+  `^$` behave as the regex they are, per line.
+- **Wildcards and repetition are regex, not glob.** In Unicode mode `.` matches
+  one Unicode scalar value, not a byte and not a grapheme/cluster (composed `é`
+  is one; decomposed `e`+U+0301 is two; `👍🏽` is two). Repetition applies to the
+  preceding atom or group with the crate’s rules (`*`, `+`, `?`, `{m}`, `{m,n}`,
+  `{m,}`; malformed ranges are pattern errors). Greedy vs lazy can affect which
+  match the crate would return, but minigrep only observes whether one exists,
+  so it cannot affect which lines are selected.
+- **Classes: know which kind you are writing.** In Unicode mode `\w`, `\d`, and
+  `\s` (and their negations) are Unicode-aware, as are `\p{...}`/`\P{...}` and
+  ranges of Unicode scalar values in `[...]`. POSIX classes are ASCII-oriented,
+  even in Unicode mode: `[[:alpha:]]` is ASCII letters, `[[:digit:]]` ASCII
+  digits, `[[:space:]]` ASCII whitespace, and likewise the other `[[:...:]]`
+  forms—not a Unicode category. (Use `\p{...}` when Unicode is wanted; note
+  `\d` is Unicode decimal digits, not every numeric like `Ⅳ`.) In Unicode mode
+  `[\xFF]` means scalar U+00FF, not raw byte `FF`. `.` and classes—including
+  negated classes—do not match invalid UTF-8 sequences; ASCII literals still can.
+  `\b` is Unicode-aware by default; behavior adjacent to invalid bytes is the
+  crate’s, not a separately guaranteed minigrep boundary rule.
+- **Alternation and groups follow regex precedence.** `|` is lowest precedence:
+  `^cat|dog$` is `(^cat)|(dog$)`, not `^(cat|dog)$`. An empty alternative matches
+  empty text and can therefore select every line. Groups—capturing,
+  non-capturing, named, nested—only structure the pattern: they affect whether a
+  line is selected (precedence, repetition scope, or an inline flag’s scope),
+  and capture text is never printed, returned, or otherwise observable. There is
+  no capture-group feature beyond that.
+- **Inline flags are allowed Rust syntax and are the user’s own override.**
+  `(?i)`, `(?-i)`, `(?u)`, `(?-u)`, scoped forms like `(?i:...)`/`(?-u:...)`,
+  and other flags the crate accepts (e.g. `(?x)`) are not rejected, rewritten, or
+  diagnosed by minigrep; the crate’s scoping rules apply. They are part of
+  PATTERN and are applied to the one regex uniformly for every input—never per
+  file, never from sniffing. Use them when you mean to override the builder
+  default: `(?-u)` opts the affected pattern/portions out of Unicode mode, making
+  `.`, classes, and boundaries byte/ASCII-oriented and permitting matches of raw
+  invalid bytes (so the Unicode-mode invalid-UTF-8 guarantees above no longer
+  apply there); `(?-i)` defeats `-i` for its scope, and `(?i)` enables folding
+  without `-i`. This is the user asking for different semantics, not minigrep
+  switching semantics; if a run must be Unicode- or case-invariant regardless of
+  PATTERN, that would be a separate, deliberately designed restriction, not this
+  contract. `-F` literalizes these too.
+- **`-i` is simple case folding, not full caseless matching.** It sets
+  `RegexBuilder::case_insensitive(true)`: Unicode-aware simple fold, not locale
+  behavior and not full string/case folding. `äpfel` matches `ÄPFEL`, `ſ` folds
+  with `s`, and Greek sigma forms fold together, but `ß` does not match `ss` and
+  `ﬁ` does not match `fi`. PATTERN can override it inline as above.
 - Empty pattern (Stage 1 slice decision, chosen to match grep/regex behavior):
   allowed and documented; it matches every line, so every line is selected and
-  `-v` selects none. It is not a usage error.
+  `-v` selects none. It is not a usage error. This composes with the rest: e.g.
+  an empty alternative in PATTERN also matches every line.
+
+The invalid-UTF-8 consequence above is the default Unicode-mode contract, not a
+barrier against a user’s `(?-u)`. It is acceptable because binary files are
+handled by the binary policy below, and text files with a few bad bytes remain
+searchable for ordinary patterns. This section settles syntax semantics only; it
+does not add output behavior, captures, or per-file modes.
 
 ### Line handling
 
@@ -518,7 +597,11 @@ Owner-confirmed contract (grep-like).
   usage error; `[-e] PATTERN [PATH...]` covers both forms (with `-e`, PATTERN is the option’s value
   and PATH... the optional positionals). We do not promise clap’s wording is stable across versions; tests
   assert our prefix, the static usage line, exit 2, empty stdout, and stable substrings, not clap’s
-  full text. `--help`/`--version` are not errors: clap’s normal output to stdout, exit 0. A stderr
+  full text. `--help`/`--version` are not errors: clap’s normal output to stdout, exit 0. The
+  long help’s syntax summary must carry the regex-not-glob boundary and `-F` escape hatch on one
+  short line (`PATTERN is Rust regex syntax, not a glob; use -F to match it literally.`) and must
+  describe `-i` as simple case folding, not full caseless matching (the `-i` flag help likewise), not as a
+  vague “Unicode-aware”. A stderr
   write failure while rendering a usage error still exits 2.
 - Pattern errors: exactly one physical line on stderr, exit 2, before any file
   is searched, any stdin byte is read, or any stdout written. Shape (main adds only the `minigrep: ` prefix):
@@ -532,12 +615,71 @@ Owner-confirmed contract (grep-like).
   trimmed form begins `error:` (the trailing reason, e.g. `unclosed group`); a content-free
   `error:` line is skipped; if no such line yields text, the last non-empty non-`error:` line,
   else `regex error`. For any other variant, its Display, trimmed.
-  REASON is sanitized the same way (control characters escaped) and truncated to
-  160 scalar values with `…`. The crate's `regex parse error:` banner, caret art,
-  line-number notes, and its own echo of the pattern are never printed. We do not
-  promise the reason text is stable across regex versions; tests assert our prefix,
-  quoting, one-line shape, and stable substrings such as `unclosed group`, not the
-  crate's full wording. The original `regex::Error` is still preserved as the error source.
+  For guided failures, minigrep appends display-time guidance after the extracted
+  crate reason: `REASON` is `<crate reason>; <guidance>`. Guidance never replaces,
+  reorders, or edits the crate reason (including any trailing period), and never
+  enters the preserved `regex::Error` source. It is suppressed entirely for `-F`
+  (escaping makes the pattern literal, so regex-syntax advice—including “reduce
+  repetition counts”—is nonsense even if an escaped pattern exceeded a size limit).
+  Syntax guidance is keyed to the extracted reason by prefix; an upgrade that
+  rewords a reason drops its guidance rather than misapplying it. Size-limit
+  guidance is keyed to `Error::CompiledTooBig` itself, so rewording does not drop it.
+  Any other non-syntax failure gets no hint. All guidance strings are ASCII without
+  backslashes (the common reason sanitizer would double them) and, combined with the
+  locked crate reason, must fit the cap.
+
+  One non-syntax failure is guided, `Error::CompiledTooBig`: RegexBuilder’s compiled
+  program exceeds its size limit (default 10 MiB with the locked crate, but that
+  value is not minigrep’s contract and is not pinned by tests). Typical trigger is a
+  large nested/counted repetition such as `(a{1000}){1000}`, not a syntax error. REASON
+  keeps the crate’s Display (e.g. `Compiled regex exceeds size limit of 10485760 bytes.`)
+  then appends `the pattern is too big to compile; simplify it or reduce repetition counts`.
+  The diagnostic still names the supplied pattern; the reported limit is the crate’s, not
+  a minigrep setting, and there is no flag to raise it.
+
+  The glob exception is evaluated first: a non-`-F` pattern whose first character is
+  `*` or `?`, failing with reason beginning `repetition operator missing expression`,
+  gets `patterns are Rust regex, not globs (* and ? are quantifiers); -F matches PATTERN literally`.
+  It does not make `-F` a glob matcher: `-F '*.txt'` matches literal `*.txt`, not
+  `foo.txt` (use a regex such as `\.txt$` for a suffix). Valid patterns that merely
+  resemble globs (`foo.txt`, `a*.txt`, `foo?.txt`) compile and get no diagnostic.
+  Other patterns with that reason get the quantifier guidance below, including leading
+  inline flags such as `(?i)*.txt` (the glob rule looks only at the pattern’s first
+  character; minigrep does not parse a second grammar to find a later wildcard).
+
+  Syntax guidance table:
+
+  | extracted crate reason (locked crate; prefix match) | appended guidance |
+  |---|---|
+  | `repetition operator missing expression` (when not the glob case) | `a quantifier (*, +, ?, {m,n}) needs a preceding atom; add one, or escape the operator` |
+  | `invalid repetition count range, the start must be <= the end` | `use {start,end} with start <= end, e.g. {2,4}` |
+  | `unclosed counted repetition` | `write a complete {m}, {m,} or {m,n} (escape a literal brace)` |
+  | `decimal literal invalid` (only if PATTERN contains `{`) | `the repetition count is too large to parse; use a smaller number` |
+  | `repetition quantifier expects a valid decimal` | `use {m}, {m,} or {m,n} with decimal digits; {,n} is not allowed, write {0,n}` |
+  | `unclosed character class` | `a class needs at least one item and a closing ] (escape a literal bracket)` |
+  | `unclosed group` | `close every ( with ) (escape a literal parenthesis, or use -F)` |
+  | `unopened group` | `remove the unmatched ) or escape it (or use -F)` |
+  | `duplicate capture group name` | `give each named group a unique name or make one non-capturing (?:...); minigrep never outputs captures` |
+  | `backreferences are not supported` | `minigrep does not support backreferences (Rust regex has none); rewrite without them, or use -F to match literally` |
+  | `look-around, including look-ahead and look-behind, is not supported` | `minigrep does not support look-around; rewrite the pattern without it` |
+
+  The size-limit row is the separate variant rule above, not a syntax-reason row.
+  The decimal rule’s `{` condition keeps an unrelated decimal-literal failure from
+  being described as a repetition-count problem; with the locked crate this reason
+  is produced by repetition parsing (including `\b{…}`), but the condition is the
+  contract, not an assumption that it can never change. Reasons outside this table
+  (e.g. `Unicode property not found`, empty/invalid capture-group names) get no
+  invented guidance. Guidance is advice, not a promise that the suggested rewrite
+  matches the user’s intent; backreference/look-around guidance says plainly that
+  minigrep does not support those features, never hints they are typos.
+  REASON (including any hint) is sanitized the same way (control characters escaped)
+  and truncated to 160 scalar values with `…`. The crate's `regex parse error:` banner,
+  caret art, line-number notes, and its own echo of the pattern are never printed.
+  Apart from the synthetic guidance above, we do not promise the reason text is stable
+  across regex versions; tests assert our prefix, quoting, one-line shape, stable
+  substrings such as `unclosed group`, and the exact guidance wording, not the
+  crate's full wording. The original `regex::Error` is still preserved as the error
+  source and never contains guidance.
 - Per-file/per-source errors: exactly one line on stderr of the shape (run adds only the
   `minigrep: ` prefix) `minigrep: NAME: REASON`. NAME is the PATH operand as named, lossy
   UTF-8 (existing path rule), or `(standard input)` for stdin; REASON is the source `io::Error`’s Display with one trailing

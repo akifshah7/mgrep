@@ -24,6 +24,7 @@ impl Matcher {
             .map_err(|source| PatternError {
                 pattern: spec.pattern.clone(),
                 source,
+                fixed: spec.fixed,
             })?;
         Ok(Self { regex })
     }

@@ -15,6 +15,18 @@ input with at least one selection, once per operand, and stops searching it at t
 Prefix overrides are taken up: `-H/--with-filename` and `-h/--no-filename` force the lines/count
 prefix decision on or off (last one on the command line wins); default unchanged; `-h` is no longer
 help (`--help` is).
+The pattern-syntax contract is settled in DESIGN.md “Pattern syntax contract”
+(2026-12-06, owner’s request): Rust-regex syntax per line, per-line anchors, no globs,
+selection-only groups, ASCII POSIX vs Unicode `\w`/`\d`/`\s`/`\p` classes, simple (not full)
+case folding, and inline flags as the pattern author’s uniform override. The contract is
+implemented behavior, not new syntax; tests/pattern_syntax.rs now exercises it through the real
+binary (table-driven line selection with byte-exact `-n` stdout, invalid-byte inputs, inline-flag
+overrides incl. heterogeneous file/stdin operands, cross-mode selection, and exit-2 pattern/usage
+diagnostics). This is locked-crate behavior coverage, not an exhaustive proof of the crate’s
+grammar/limits. The compiled-limit case is now asserted (real-binary size-overflow table row +
+`size_limit(0)` units); the default threshold/value and other limits remain deliberately unpinned (gaps).
+Pattern-error guidance (glob → general Syntax table → CompiledTooBig) and the regex-not-glob/`-F` +
+simple-fold `--help` wording are done and pinned.
 Named files and stdin are searched with real
 matching/line/output/run/CLI behavior; recursion is not.
 The Stage 0 items that block named-file behavior were settled for this slice and are
@@ -22,14 +34,16 @@ recorded in DESIGN.md (binary policy, broken-pipe mapping, empty pattern, explic
 symlinks, duplicates, stdin). Skip-list escape hatches and Windows hidden behavior still block
 Stage 2; the predicates dev-dependency decision remains open. Stage 2 has not started. All implemented
 diagnostics follow DESIGN.md: pattern errors are one line (`minigrep: invalid pattern "…":
-REASON`), file/source errors are plain-reason `minigrep: NAME: REASON` (no errno tail; stdin is
+REASON`; guided Syntax reasons and `CompiledTooBig` append minigrep guidance after the
+crate reason, `-F` suppresses all guidance), file/source errors are plain-reason `minigrep: NAME: REASON` (no errno tail; stdin is
 `(standard input)`), non-broken-pipe
 output errors are plain-reason `minigrep: REASON` (broken pipe stays quiet), and usage errors are
 two lines (`minigrep: REASON` + static `Usage:` line, exit 2).
 
 Committed as 534775c (2026-12-06), one commit covering the stdin → count → list →
 permission-coverage → prefix-override arcs on top of the already-committed Stage 1 slice.
-A real-binary coverage audit followed: headline features all have some assert_cmd/process
+The pattern syntax/diagnostics/help work below (2026-12-06) is not committed; the 534775c
+commitment covers only the stdin/count/list/permission/prefix arcs. A real-binary coverage audit followed: headline features all have some assert_cmd/process
 coverage, but several checkmarks rest on unit/run tests or manual smoke for parts of their
 text. Those gaps are tracked, unchecked, under “Real-binary coverage gaps from the
 2026-12-06 audit” after Stage 3; a checkmark is not a claim that every clause is
@@ -139,17 +153,38 @@ coverage-gap section before treating any checkmark as exhaustive end-to-end proo
 - [x] Library tests with failing writers: broken pipe stops quietly and maps per Stage 0; non-broken-pipe output error stops traversal and exits 2; error-after-match still yields 2; aggregation across multiple named files including one unreadable.
 - [x] Integration tests (assert_cmd + tempfile): match/no-match → 0/1; invalid regex and missing path → 2; mixed match + unreadable file → matches printed, exit 2; `-v` incl. empty-file case → 1; single-file `-n` prints `LINE:TEXT` without path; multiple named files prefix `PATH:...`; invalid-UTF-8 file matched through bad bytes; final line without newline; diagnostics on stderr not stdout.
 - [x] Regression fixture `b"ok\nbad:\xff\xfe\nafter\n"`: later valid lines still searched/printed; exact behavior asserted.
-- [x] `--help` states regex syntax limits (and all three output modes incl. list’s early stop and the mode conflict) (no backrefs/look-around), skip list is Stage 2 (don’t claim it yet), and exit codes; help is `--help` only now (`-h` is the no-filename flag; `--help`/`--version` pass through clap, stdout exit 0) and help’s Usage line is the static one.
+- [x] `--help` states regex-not-glob/`-F` and `-i` simple (not full) case folding, plus regex syntax limits (and all three output modes incl. list’s early stop and the mode conflict) (no backrefs/look-around), skip list is Stage 2 (don’t claim it yet), and exit codes; help is `--help` only now (`-h` is the no-filename flag; `--help`/`--version` pass through clap, stdout exit 0) and help’s Usage line is the static one.
 
-### Diagnostics (surfaced and pinned while hardening the slice)
-- [x] Pattern compile errors: exactly one physical stderr line, exit 2 before any file/output: `minigrep: invalid pattern "PATTERN": REASON`. PATTERN is the supplied pattern (`-F`: original), 48-scalar escaped excerpt + `…`; REASON strips the regex crate’s multi-line rendering (Syntax → text after final `error:` line, else trimmed Display), sanitized, ≤160 scalars; crate banner/caret/pattern echo never printed; source `regex::Error` preserved. Tests assert exact bytes for `(` and `foo(`, substrings elsewhere.
+### Pattern syntax and diagnostics (2026-12-06)
+- [x] Pattern syntax contract settled in DESIGN.md (Rust regex per line; per-line anchors incl. CRLF;
+  scalar dot; crate repetition rules; Unicode classes vs ASCII POSIX; groups selection-only; inline flags
+  are the author’s uniform override incl. `(?-u)`; `-i` simple fold; no globs; diagnostics syntax-only).
+  README/FEATURES matching wording fixed (POSIX no longer “Unicode-aware”; `-F` never makes a glob matcher).
+- [x] tests/pattern_syntax.rs: 19 real-binary tests covering the testable contract clauses and every error-table row incl.
+  invalid bytes, heterogeneous file/stdin operands, inline-flag overrides, cross-mode selection, exact
+  guidance suffixes, one-line/exit-2/empty-stdout/cap, help wording; self-contained (no scratch audit files).
+- [x] Pattern compile-error guidance: crate reason preserved first, minigrep hint appended after `; `,
+  never replaces/edits source; suppressed for `-F`; unknown reasons get none. Glob hint for leading `*`/`?`
+  repetition-missing; Syntax table for quantifier/range/counted/decimal-too-large/class/group/duplicate/
+  backreference/look-around (reason-prefix keyed); `CompiledTooBig` → “the pattern is too big to compile …”
+  (variant keyed). See the detailed Pattern compile errors item under Diagnostics.
+- [x] `--help`: regex-not-glob/`-F` short line; `-i` simple case folding, not full caseless (long + flag).
+
+### Diagnostics
+- [x] Pattern compile errors: exactly one physical stderr line, exit 2 before any file/output: `minigrep: invalid pattern "PATTERN": REASON`. PATTERN is the supplied pattern (`-F`: original), 48-scalar escaped excerpt + `…`; REASON strips the regex crate’s multi-line rendering (Syntax → text after final `error:` line, else trimmed Display), sanitized, ≤160 scalars; crate banner/caret/pattern echo never printed; source `regex::Error` preserved. Guidance (never replacing the crate reason, suppressed for `-F`) is pinned exactly in error.rs units
+and tests/pattern_syntax.rs real-binary table: glob hint for leading `*`/`?` repetition-missing,
+quantifier/range/unclosed-counted/decimal-too-large/quantifier-decimal, class, group, duplicate-name,
+backreference and look-around rules (Syntax, reason-prefix keyed), plus `Error::CompiledTooBig` →
+“the pattern is too big to compile …” (variant-keyed; default limit not pinned; table row uses
+`(a{1000}){1000}` on file and stdin). Other non-syntax failures and unknown reasons get none. DESIGN
+“Pattern errors” is the table; crate wording stays substring/prefix-level beyond that.
 - [x] File errors: `minigrep: PATH: REASON`, one line, exit behavior unchanged; kind (open/sniff/read/directory) typed but never printed; one trailing ` (os error N)` stripped in Display (source preserved incl. tail); directory operand synthesizes exactly `Is a directory` (platform-independent); traversal errors (Stage 2) must adopt the rule. Covered by CLI exact-byte (Unix): real EACCES end-to-end, not mock readers — chmod-000 regular file and file under chmod-000 directory (both proven unreadable to the test uid) plus missing file, each in first/middle/last position and single-operand, in lines, `-c` and `-l`, asserting exact one-line `minigrep: PATH: Permission denied` / `...: No such file or directory`, exit 2, and good operands before/after (and stdin after) still searched/reported; symlink-directory and unit Display/source tests. Real CLI covers open failures only; named-file mid-read/sniff errors are unit/run, not process-tested (gap section). Non-Unix untested.
 - [x] Usage errors: exactly two stderr lines — `minigrep: REASON` then static `Usage: minigrep [OPTIONS] [-e] PATTERN [PATH...]` — exit 2, stdout empty; never clap’s `error:` block/tips/derived `<ARGS>...` usage/help line. Operand validation is ours: `missing PATTERN` (PATH is optional now), `PATTERN must be valid UTF-8`; `-` is a valid stdin operand; `-c/--count and -l/--files-with-matches are mutually exclusive` when both mode flags are given. Clap failures condensed to first non-empty line (`error:` stripped, fallback `invalid arguments`), control chars escaped, ≤160 scalars. Covered exact-byte for the validation cases + prefix/substring for clap reasons, `--` + `-` (stdin), non-UTF-8 operand (Unix), help/version stdout+0. Real smoke incl. closed-stderr → exit 2.
 - [x] Output errors: non-broken-pipe write/flush failure prints exactly one line `minigrep: REASON` — no `output:` segment, no path — source tail stripped in Display (source preserved); run stops, exit 2; stderr failure while diagnosing still forces 2; broken pipe stays quiet (no line), exit 0 unless a real error already occurred, then 2. Unit exact bytes (`nope`, `flush failed`) + real `/dev/full` flush and mid-run write failures (Unix, device-gated).
 - [x] Unterminated final line terminated in output in every mode (formatter appends `\n` only when raw lacks one): single/`-n`/prefixed multi/`-v`/invalid UTF-8/lone-CR final/CRLF-then-unterminated; regression coverage added after a stale-build false alarm (behavior was already correct; user confirmed after rebuild).
 - Note (not done): traversal/walk diagnostics don’t exist yet; DESIGN.md requires them to follow these REASON rules when Stage 2 lands.
 
-Stage gate: `cargo test --offline` green on Rust 1.75 (200 tests incl. integration: 119 lib, 9 binary, 71 CLI, 1 skeleton) and `cargo check --offline --all-targets` warning-free; manual smoke `cargo run --offline -- PATTERN [FILE]` incl. piped stdin (match/no-match, `-n`/`-v`, binary report, repeated `-`, prefix mix, invalid pattern with stdin, closed stdout pipe) and count mode (single/multi/prefix incl. stdin label, duplicates, zero counts vs exit 1, `-v`, `-n` ignored, missing-file mix exit 2 with counts preserved, directory operand + stdin, binary incl. `-v`, invalid pattern with held stdin, `/dev/full` output failure, closed stdout pipe), and list mode (single/absent/invert/`-n` ignored, duplicates per occurrence, missing/directory mix exit 2 with names preserved, binary listed no report, repeated `-`, live-pipe stdin held open → exits 0 at first selection, >8192-byte buffered-remainder repeated `-`, directory-fd stdin Read error, `/dev/full` name-write failure, closed stdout pipe incl. later operands), and real permission/missing matrix (chmod-000 file + locked-directory file proven unreadable; exact stderr, exit 2, first/middle/last positions, all modes, stdin after bad operand), and prefix overrides (`-H`/`-h` single/multi/repeated stdin, `-Hh`/`-hH`/triples, directory operand overridden with diagnostic preserved, binary report naming under `-h`, list ignoring both, `-h` no longer help). Earlier slice manual smoke: missing file/directory/symlink, permission denied, invalid pattern shapes, usage matrix incl. closed stderr, `/dev/full` output failures, broken-pipe quiet, unterminated final line. `cargo fmt`/`clippy` are not installed on this machine. DESIGN.md synced. Not a full v1 gate: recursion absent, Stage 0 Stage-2 items open, Stage 3 partial (see below). Manual smoke is not preserved as tests; automated real-binary gaps are tracked unchecked under “Real-binary coverage gaps from the 2026-12-06 audit” (after Stage 3).
+Stage gate: `cargo test --offline` green on Rust 1.75 (latest 228: 128 lib, 9 binary, 71 CLI, 19 pattern_syntax integration, 1 skeleton; earlier gate 200) and `cargo check --offline --all-targets` warning-free; manual smoke `cargo run --offline -- PATTERN [FILE]` incl. piped stdin (match/no-match, `-n`/`-v`, binary report, repeated `-`, prefix mix, invalid pattern with stdin, closed stdout pipe) and count mode (single/multi/prefix incl. stdin label, duplicates, zero counts vs exit 1, `-v`, `-n` ignored, missing-file mix exit 2 with counts preserved, directory operand + stdin, binary incl. `-v`, invalid pattern with held stdin, `/dev/full` output failure, closed stdout pipe), and list mode (single/absent/invert/`-n` ignored, duplicates per occurrence, missing/directory mix exit 2 with names preserved, binary listed no report, repeated `-`, live-pipe stdin held open → exits 0 at first selection, >8192-byte buffered-remainder repeated `-`, directory-fd stdin Read error, `/dev/full` name-write failure, closed stdout pipe incl. later operands), and real permission/missing matrix (chmod-000 file + locked-directory file proven unreadable; exact stderr, exit 2, first/middle/last positions, all modes, stdin after bad operand), and prefix overrides (`-H`/`-h` single/multi/repeated stdin, `-Hh`/`-hH`/triples, directory operand overridden with diagnostic preserved, binary report naming under `-h`, list ignoring both, `-h` no longer help). Earlier slice manual smoke: missing file/directory/symlink, permission denied, invalid pattern shapes, usage matrix incl. closed stderr, `/dev/full` output failures, broken-pipe quiet, unterminated final line. `cargo fmt`/`clippy` are not installed on this machine. DESIGN.md synced. Not a full v1 gate: recursion absent, Stage 0 Stage-2 items open, Stage 3 partial (see below). Manual smoke is not preserved as tests; automated real-binary gaps are tracked unchecked under “Real-binary coverage gaps from the 2026-12-06 audit” (after Stage 3).
 
 ### Real-binary coverage gaps from the 2026-12-06 audit (Stage 3 hardening)
 
@@ -159,8 +194,28 @@ Found by cross-checking every checked box in the multiple-inputs / stdin / prefi
 the committed Stage 1 behavior; these are missing *process-level* evidence, mostly for
 error timing and cross-products already covered by unit/run tests. Close each with an
 assert_cmd/process test (or deliberately amend the checkmarked item’s wording); complements,
-does not duplicate, the Stage 3 edge pass (163) and Stage 2 recursion items.
+does not duplicate, the Stage 3 edge pass (163) and Stage 2 recursion items. Pattern-syntax
+contract clauses are no longer only manual-audit evidence: tests/pattern_syntax.rs (19 tests)
+covers them at process level, including the size-overflow row; crate grammar/limit details beyond that
+table are not exhaustive, and `-F`’s diagnostic clause is not process-forced (gaps below).
 
+- [ ] `-F` diagnostic clause through the real binary when the *escaped* pattern still fails
+  compilation: DESIGN requires PATTERN in the diagnostic to be the supplied string before escaping
+  (not the regex `regex::escape` produced), and guidance to be suppressed. Today’s tests pin this only
+  by constructing `PatternError { fixed: true, … }` at unit level (incl. forced `CompiledTooBig` source);
+  no process test makes `-F` fail. The obvious route is a literal long enough to exceed RegexBuilder’s
+  default size limit (escaping cannot make it a syntax error), but that needs a very large generated literal whose compiled
+  program exceeds the 10 MiB limit, plus a potentially slow/memory-heavy compile, and is deliberately not in the suite; until then the clause is contract/unit, not E2E.
+  (`-F '(a{1000}){1000}'` just matches those literal bytes and exits 1.)
+- [ ] Crate compile limits/grammar beyond the pinned table: default `size_limit` value/behavior (10 MiB /
+  10485760 with locked regex 1.13.2, intentionally not a minigrep contract nor pinned), behavior near the
+  threshold and across regex upgrades, other builder limits/options we never set, `CompiledTooBig` Display
+  wording (variant-keyed selection survives rewording; other non-syntax variants still get no hint),
+  Syntax-reason rewording/dropping (guidance is reason-prefix keyed and must be re-checked on upgrade),
+  decimal-literal overflow boundaries (only “is decimal invalid” rows pinned, not the exact threshold;
+  `u64::MAX` probes invalid), nested-repetition compile time/memory beyond the one row, and crate behavior
+  not exercised by tests/pattern_syntax.rs (e.g. invalid-byte `\b`; unrecognized `\k<…>`/`(?P=…)`; other
+  parse reasons). Do not treat the guidance table as exhaustive crate semantics.
 - [ ] Named-file mid-read and sniff failures: a file that opens successfully then fails
   reading/sniffing (not just missing/EACCES/directory open errors). Assert exact one-line
   `minigrep: PATH: REASON`, exit 2, no count/report/name for the failed input, earlier output

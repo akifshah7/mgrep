@@ -11,7 +11,7 @@ DESIGN.md; staged work is FEATURES.md.
 
 Session arcs: Stage 1 explicit-file slice built from the skeleton, then owner-driven
 hardening of everything that slice prints; then stdin taken up at the owner's request;
-then count mode taken up at the owner's request; then prefix overrides taken up at the owner's request; then a wrap-up commit and coverage audit. All of it is unreleased.
+then count mode taken up at the owner's request; then prefix overrides taken up at the owner's request; then a wrap-up commit and coverage audit; then pattern contract/diagnostics/help work (uncommitted). All of it is unreleased.
 
 Second arc (stdin): `-` is now a PATH operand meaning standard input, and an omitted PATH
 searches stdin (`minigrep needle`, `minigrep -e needle`); no tty gate, so a terminal stdin
@@ -157,6 +157,53 @@ recursion remain open as before.
   audit/checklist edits; the gap items are unimplemented and intentionally unverified. Non-Unix
   untested; fmt/clippy unavailable; clean-target build not done.
 
+Pattern work (2026-12-06; owner’s requests; uncommitted): manual real-binary audit first found DESIGN
+under-specifying syntax, not a selection behavior bug. Settled and implemented diagnostics on top of that.
+
+- **Contract (DESIGN “Pattern syntax contract”)**: PATTERN is the locked Rust `regex`/`regex-syntax`
+  crates’ syntax, not a glob and not PCRE; boolean unanchored search of one line’s text; anchors per line
+  incl. CRLF text rules; `.` is one Unicode scalar; crate repetition rules; `-i` is Unicode simple case
+  folding, not full caseless matching; `\w`/`\d`/`\s`/`\p` are Unicode while POSIX `[[:…:]]` classes are
+  ASCII-oriented; groups only structure selection (captures never printed/returned); inline flags such as
+  `(?-u)`/`(?-i)` are allowed Rust syntax and the pattern author’s own override, applied uniformly to every
+  input (never per-file/sniffed); `-F` literalizes flags/groups and never makes a glob matcher. README and
+  FEATURES matching wording synced (bare “Unicode-aware” class wording dropped). No matching, selection,
+  output-mode, line-splitting, or exit-code behavior changed anywhere in this work.
+- **Tests**: new tests/pattern_syntax.rs (19 real-binary tests) turns the audit into table-driven selection
+  coverage (byte-exact `-n` stdout vs original raw lines incl. CRLF/CR/invalid UTF-8/unterminated; exit from
+  selection), Unicode wildcards/classes, repetition (incl. invalid-byte limits), boundaries, alternation,
+  groups, folding, inline-flag overrides across heterogeneous file/stdin operands, cross-mode selection, and
+  exit-2/one-line diagnostics incl. every error-table row on file and stdin. Locked-crate behavior, not an
+  exhaustive proof of grammar/limits; invalid-byte `\b` not asserted.
+- **Guidance** (`src/error.rs`, display-time only; `regex::Error` source never contains it): crate reason
+  always first after `invalid pattern "…": `, then `; ` + our ASCII hint; still exactly one stderr line,
+  exit 2, empty stdout, before search; PATTERN excerpt 48 scalars; REASON sanitized/capped 160 (all pinned
+  hints fit). `-F` suppresses every hint; unknown reasons get none. Glob rule evaluated first: leading `*`/`?`
+  with `repetition operator missing expression` → “patterns are Rust regex, not globs (* and ? are quantifiers);
+  -F matches PATTERN literally”. Other such failures get “a quantifier … needs a preceding atom”. Syntax table
+  (reason-prefix keyed): invalid range, unclosed counted repetition, `decimal literal invalid` → “the repetition
+  count is too large to parse; use a smaller number” (only when PATTERN contains `{`), quantifier-expects-decimal
+  (`{0,n}`), unclosed class, unclosed/unopened group, duplicate capture name, backreferences → plainly “minigrep
+  does not support backreferences … rewrite without them”, look-around → plainly “minigrep does not support
+  look-around; rewrite the pattern without it”. A reason rewording drops Syntax guidance. Separately,
+  `Error::CompiledTooBig` (e.g. `(a{1000}){1000}`, which failed with `Compiled regex exceeds size limit of
+  10485760 bytes.`) → “the pattern is too big to compile; simplify it or reduce repetition counts”; variant-keyed,
+  so rewording does not drop it. The 10 MiB default is the locked crate’s, not a minigrep contract/setting. DESIGN
+  “Pattern errors” has the full table/trigger contract; README shows real diagnostics. Existing exact `foo(`/`(`
+  diagnostics updated to group guidance. (Evolution: glob-only hint → generalized Syntax table → size-limit variant;
+  intermediate suite totals 222 → 227 → 228.)
+- **Help**: `--help` now carries one short line, “PATTERN is Rust regex syntax, not a glob; use -F to match it
+  literally.”; `-i` described as “case-insensitively with simple case folding, not full caseless matching” (flag
+  help likewise), replacing “Unicode-aware”. DESIGN CLI contract pins this; CLI/pattern_syntax help tests pin it.
+- **Verification (final, Rust 1.75)**: `cargo test --offline` 228 passed — 128 lib (incl. guidance units forcing
+  `size_limit(0)`), 9 binary, 71 CLI, 19 pattern_syntax, 1 skeleton; `cargo check --offline --all-targets`
+  warning-free; `git diff --check` ok; fmt/clippy unavailable; clean-target build not done; non-Unix untested.
+  Selection behavior was not re-audited beyond the committed coverage.
+- **Not done / new gaps** (FEATURES): no process test forces `-F` to fail compilation, so DESIGN’s “diagnostic
+  names the original PATTERN, not the escaped regex” and guidance suppression are unit-pinned only; route is a
+  literal large enough to exceed the size limit, not in suite. Crate limits/grammar beyond the table unpinned:
+  exact default threshold/behavior, decimal overflow boundaries, other builder limits, reason rewording on upgrade.
+
 ### Added
 - DESIGN.md: v1 design and rationale — byte-oriented matching with one
   Unicode-mode regex semantics, CRLF/line handling, binary policy proposal,
@@ -192,9 +239,10 @@ recursion remain open as before.
   `BufReader` across operands so early stop cannot discard bytes a later `-` needs; `-l`/`--files-with-matches`
   clap flag; `-c` + `-l` rejected as a usage error; help/README document the contract; tests incl. early-stop
   positions, poisoned tails, buffered-remainder repeated `-`, and output failure after an earlier listed input.
-- FEATURES.md real-binary coverage-gap checklist (2026-12-06): 14 unchecked items from the
+- FEATURES.md real-binary coverage-gap checklist (2026-12-06): originally 14 unchecked items from the
   audit, scoped as process-level evidence gaps; checked items annotated where real coverage is
-  partial. No DESIGN.md behavior change.
+  partial. Pattern wrap-up added two more (`-F` diagnostic clause not process-forced; crate compile
+  limits/grammar beyond the pinned table) → 16. No DESIGN.md behavior change.
 - Prefix overrides (2026-12-06): `PrefixMode::{Auto, WithFilename, NoFilename}` on `RunConfig.prefix`
   (default Auto), re-exported; run's up-front prefix decision matches on it (List mode always false;
   overrides skip the directory stat); formatter/search unchanged; `-H`/`--with-filename` and
@@ -235,7 +283,8 @@ recursion remain open as before.
   (`No such file or directory (os error 2)` → `No such file or directory`). A directory operand
   synthesizes exactly `Is a directory` on every platform (Unix open succeeds on directories).
   Source errors are preserved unchanged; only Display strips. Stage 2 traversal errors must adopt the rule.
-- Pattern compile errors are now one physical stderr line: `minigrep: invalid pattern
+- Pattern compile errors are now one physical stderr line (guidance rules detailed in the pattern
+  entry above): `minigrep: invalid pattern
   "PATTERN": REASON`, exit 2 before any file is searched or stdout written. PATTERN is the
   supplied pattern (for `-F`, before escaping), a 48-scalar excerpt with `…` when truncated,
   escaped inside quotes so newlines/control characters cannot break the line. REASON is the

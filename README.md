@@ -17,7 +17,7 @@ Usage:
     minigrep x -                       # '-' is stdin
     minigrep x file.txt - other.txt    # stdin between files, in order
 
-    -F  fixed string        -i  case-insensitive (Unicode-aware)
+    -F  fixed string        -i  case-insensitive (Unicode simple fold, not full)
     -v  select non-matches  -n  print 1-based line numbers (ignored with -c/-l)
     -c  print the count of selected lines per input instead of the lines
     -l  print just the name of each input with at least one selected line
@@ -26,12 +26,21 @@ Usage:
     -e  pattern, for patterns beginning with '-'
     --help  print help (-h is not help)
 
-PATTERN is Rust regex syntax (linear-time; no backreferences or look-around).
-An empty pattern matches every line; with `-v` nothing is selected.
+PATTERN is Rust regex syntax (linear-time; no backreferences or look-around), not a glob
+(`*.txt` is an invalid regex; a dot in `foo.txt` is a wildcard). Matching is per line:
+`^`/`$` anchor to each line, and the CRLF terminator’s CR is stripped from matched text
+(embedded or lone CR is not; see the contract). Groups only
+affect selection; captures are never printed or returned. See DESIGN.md, “Pattern syntax
+contract”, for classes (Unicode `\w`/`\d`/`\s`/`\p` vs ASCII POSIX), inline flags, and
+Unicode/invalid-byte details. An empty pattern matches every line; with `-v` nothing is selected.
 
 Matching is byte-oriented: inputs need not be UTF-8, and in lines mode selected lines are printed
-exactly as read (CRLF preserved, a missing final newline is terminated). One
-Unicode-mode regex is used for every input. In lines and count modes a source whose first
+exactly as read (CRLF preserved, a missing final newline is terminated). One regex is compiled
+per run and used unchanged for every input: Unicode mode is its builder default and `-i` enables
+simple folding, but an inline flag in PATTERN (e.g. `(?-u)` or `(?-i)`) is allowed Rust syntax and
+is the pattern author’s own override, applied uniformly to all inputs. minigrep never sniffs a file
+and switches regex semantics; default Unicode-mode matching does not match invalid UTF-8 sequences
+with `.` or classes unless the pattern opts out with `(?-u)`. In lines and count modes a source whose first
 8192 bytes contain NUL is binary: in lines mode no line bytes are printed; after a clean scan,
 if any line was selected, exactly one `NAME: binary file matches` line is printed and counts as a
 match (count mode counts binary sources like text, no report). A read error mid-scan prints no
@@ -139,9 +148,23 @@ no-filename override above, so bare `minigrep -h` is a usage error (`missing PAT
 `--help` for help.
 
 A pattern that fails to compile is one line on stderr, exit 2, before any file is
-searched: `minigrep: invalid pattern "foo(": unclosed group`. The pattern is shown as a
-quoted, escaped excerpt (48 characters, then `…`); the reason is the regex crate’s failure
-without its multi-line caret rendering.
+searched. The pattern is shown as a quoted, escaped excerpt (48 characters, then `…`);
+the reason is the regex crate’s failure without its multi-line caret rendering, and
+for many compile failures minigrep appends its own guidance after that reason:
+
+```text
+minigrep: invalid pattern "foo(": unclosed group; close every ( with ) (escape a literal parenthesis, or use -F)
+minigrep: invalid pattern "a{999999999999999999999}": decimal literal invalid; the repetition count is too large to parse; use a smaller number
+minigrep: invalid pattern "^(a)\\1$": backreferences are not supported; minigrep does not support backreferences (Rust regex has none); rewrite without them, or use -F to match literally
+minigrep: invalid pattern "*.txt": repetition operator missing expression; patterns are Rust regex, not globs (* and ? are quantifiers); -F matches PATTERN literally
+minigrep: invalid pattern "(a{1000}){1000}": Compiled regex exceeds size limit of 10485760 bytes.; the pattern is too big to compile; simplify it or reduce repetition counts
+```
+(The size-limit number is RegexBuilder’s default, not a minigrep setting; no flag raises it.)
+
+These are five separate one-line diagnostics (shown without wrapping). Guidance is
+suppressed for `-F`; it never makes `-F` a glob matcher (`-F '*.txt'` matches literal
+`*.txt`, not `foo.txt`; use a regex such as `\.txt$` for a suffix). DESIGN.md “Pattern
+errors” has the exact guidance table, triggers, and cap.
 
 Exit codes: 0 = at least one line printed or binary report printed (lines mode), at least one
 input printed a count >0 (`-c`), or at least one input’s name was printed (`-l`); 1 = none of

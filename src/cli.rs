@@ -28,9 +28,10 @@ const REASON_EXCERPT_CHARS: usize = 160;
                   -l/--files-with-matches it prints just the name of each input that \
                   selects at least one line, then stops searching that input. -c and -l \
                   are mutually exclusive.\n\n\
-                  PATTERN is Rust regex syntax by default (linear-time; no \
-                  backreferences or look-around). -F treats it as a fixed string, \
-                  -i matches case-insensitively (Unicode-aware), -v selects lines \
+                  PATTERN is Rust regex syntax, not a glob; use -F to match it literally.\n\
+                  The regex is linear-time; no backreferences or look-around. -i matches \
+                  case-insensitively with simple case folding, not full caseless \
+                  matching; -v selects lines \
                   that do not match, -n prints 1-based line numbers (ignored with \
                   -c/-l). An empty pattern matches every line (with -v, none are \
                   selected).\n\n\
@@ -90,7 +91,7 @@ struct Cli {
     /// Treat PATTERN as a fixed string, not a regex
     #[arg(short = 'F', long = "fixed-strings")]
     fixed: bool,
-    /// Case-insensitive matching (Unicode-aware)
+    /// Case-insensitive matching (simple case folding)
     #[arg(short = 'i', long = "ignore-case")]
     ignore_case: bool,
     /// Select lines that do NOT match
