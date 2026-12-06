@@ -1,7 +1,8 @@
-//! minigrep library skeleton.
+//! minigrep library: byte-oriented search over explicitly named files.
 //!
-//! Module layout and public shape follow DESIGN.md. No search behavior is
-//! implemented yet: the stage modules are empty and `run` lands in Stage 1.
+//! The binary only parses arguments and maps [`RunReport`] to an exit code.
+//! Matching, line handling, formatting, and error classification live here and
+//! are tested with injected readers/writers. Recursion (Stage 2) is not here yet.
 
 mod config;
 mod error;
@@ -14,4 +15,4 @@ mod walk;
 
 pub use config::{PatternSpec, RunConfig, SearchConfig, WalkConfig};
 pub use error::{FatalError, OutputError};
-pub use run::RunReport;
+pub use run::{run, RunReport};

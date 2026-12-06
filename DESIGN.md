@@ -1,16 +1,19 @@
 # minigrep design
 
-Status: agreed working design for v1, reviewed by the owner. No search behavior
-exists. The owner has confirmed the exit-code contract and the path-prefix rule
-as written below. Other sections are working proposals unless marked confirmed;
-the open questions section is still unresolved. Changes to settled behavior come
-through edits to this file first.
+Status: agreed working design for v1, reviewed by the owner. The owner has
+confirmed the exit-code contract and the path-prefix rule as written below. Other
+sections are working proposals unless marked confirmed; the remaining open
+questions section is still unresolved. Changes to settled behavior come through
+edits to this file first.
 
-Current implementation status (2026-12-06): Cargo.toml is trimmed to the v1
-direct dependencies plus dev-dependencies. A Stage 0 skeleton exists — the
-module files from the architecture section, public config/report type shapes, and
-one integration test — but no matching, traversal, output, CLI, or run behavior.
-Stage 0 decision items are not complete; see FEATURES.md.
+Current implementation status (2026-12-06): the Stage 1 explicit-file slice is
+implemented and tested — regex/fixed/case/invert matching, byte lines, binary
+reporting, output formatting, `run`, and the clap CLI for named file operands.
+There is no recursion (directory operands are a per-file error and do not yet
+imply the Stage 2 skip-list contract), and no stdin operand. Several Stage 0
+items were settled for this slice at the owner's request; those decisions are
+marked below and in FEATURES.md. Skip-list escape hatches, Windows hidden
+behavior, stdin, and the predicates dev-dependency remain open.
 
 Environment constraints that shape every choice:
 
@@ -134,12 +137,13 @@ Consequences to document for users:
   because binary files are handled by the binary policy below, and text files
   with a few bad bytes remain searchable for ordinary patterns.
 - `-F` is implemented as `regex::escape(pattern)` before building the regex, so
-  metacharacters are literal. The CLI pattern itself must be valid UTF-8 (clap
-  `String`); matching its UTF-8 bytes against raw line bytes is the defined
-  behavior.
+  metacharacters are literal. The CLI pattern itself must be valid UTF-8 (validated
+  for positional operands by the CLI; usage error otherwise); matching its UTF-8 bytes
+  against raw line bytes is the defined behavior.
 - `-i` is `RegexBuilder::case_insensitive(true)` (Unicode-aware).
-- Empty pattern: regex matches every line, so `-v` selects none. Open question
-  below whether to allow/document or reject as usage.
+- Empty pattern (Stage 1 slice decision, chosen to match grep/regex behavior):
+  allowed and documented; it matches every line, so every line is selected and
+  `-v` selects none. It is not a usage error.
 
 ### Line handling
 
@@ -157,20 +161,23 @@ Consequences to document for users:
 - Empty file: zero lines; with `-v` there is nothing to select, so the file
   contributes no match (exit 1 if nothing else matches).
 
-### Binary files (proposal, needs confirmation)
+### Binary files (Stage 1 slice decision)
 
 Sniff the first 8192 bytes exactly: read up to 8192 bytes into a buffer, then
 chain that buffer back in front of the remaining reader so no bytes are lost
 (this is robust for pipes/short reads; `fill_buf` alone is not). If any byte is
 NUL, treat the file as binary.
 
-Proposed behavior: do not emit matching line bytes (avoid dumping binary into a
-terminal/pipe); if at least one line is selected, emit one report line
-`PATH: binary file matches`; it counts as a match for exit purposes. Open
-sub-question: scan the whole binary file before reporting (simple, preserves
-later read-error detection) versus stop at first selected line (faster, but
-errors after that point go unreported). Recommend scanning all for predictable
-errors unless performance demands otherwise; decide before implementation.
+Decided behavior for the explicit-file slice: do not emit matching line bytes
+(avoid dumping binary into a terminal/pipe). Scan the whole binary file, even
+after a line has been selected, so later read errors are still detected; then,
+if at least one line was selected, emit exactly one report line
+`PATH: binary file matches` (path bytes as for other output, then the literal
+suffix). That report counts as a match for exit purposes. Because the report is
+emitted only after a clean end of file, a read error on a binary file emits no
+binary report: any selections from that file do not count as a match, the error
+is diagnosed, and the run exits 2. Selections already printed from other files
+still count as matches, but 2 wins.
 
 Rationale: grep-like “binary file matches” rather than either corrupting the
 terminal or silently treating binary as text. This is detection by NUL only, not
@@ -218,17 +225,18 @@ the fixed list is simply the documented v1 contract.
 
 ### Other traversal rules (working proposals)
 
-- `follow_links(false)`: do not follow symlinked directories; avoids cycles and
-  surprise escapes from the named tree. A symlink encountered during recursion is
-  not descended. Explicitly named root that is a symlink to a file: proposal is
-  to search it (opening follows the link); a root symlink to a directory should
-  not become recursive traversal. This needs a decision and a test, not an
-  accident of walkdir’s behavior.
+- `follow_links(false)`: do not follow symlinked directories during recursion;
+  avoids cycles and surprise escapes from the named tree. A symlink encountered
+  during recursion is not descended. Stage 1 slice decision for explicitly named
+  roots: a root symlink whose target is a file is searched (opening follows the
+  link); a root symlink whose target is a directory is not recursed into. In the
+  explicit-file slice it is a per-file error (exit 2); Stage 2 must keep it from
+  becoming recursive traversal and test that.
 - Deterministic output: `sort_by_file_name()` so repeated runs emit entries in a
   stable order. Accept the per-directory sorting cost; no parallelism.
 - Multiple PATH operands are processed in command-line order, each recursively
-  sorted. The same file named twice is searched twice (document, or dedupe
-  deliberately later).
+  sorted. Stage 1 slice decision: duplicate file operands are searched twice, as
+  named, and may print duplicate matches; they are not deduplicated.
 - Traversal and per-file errors never abort the run; see errors/exit codes.
 - A file that disappears between traversal and open is a per-file error (exit 2),
   not a panic and not a silent skip.
@@ -291,12 +299,14 @@ The prefix rule is owner-confirmed; the rest are working proposals.
   exact wording is part of the contract and must be tested.
 - Stdout is buffered/locked by the caller; per-line code must not flush. Color,
   if ever added, belongs only in the output layer.
-- Broken pipe (owner decision): if writing to stdout fails with `BrokenPipe`,
-  stop searching quietly — no panic, no diagnostic, no attempt to keep writing.
-  Concrete proposal to confirm: treat it as a clean stop with exit 0 if no real
-  error has already occurred, otherwise exit 2 (real errors still win). If the
-  owner means “always exit 0 on broken pipe” or GNU-style exit 2, only the exit
-  mapping and tests change.
+- Broken pipe (owner decision “stop quietly”; Stage 1 slice mapping chosen at
+  the owner's request): if writing to stdout, or flushing it at end of run, fails
+  with `BrokenPipe`, stop searching immediately — no panic, no diagnostic, no
+  attempt to keep writing to stdout or to process remaining files. Treat it as a
+  clean stop with exit 0 if no real error (per-file/walk, non-broken-pipe output,
+  stderr failure) has already occurred, even if nothing had been selected yet;
+  otherwise exit 2. A broken pipe is not reported in stderr and does not make
+  `had_error` true; it is carried in `output_error`.
 
 ## Errors and exit codes
 
@@ -308,13 +318,71 @@ Owner-confirmed contract (grep-like).
   open/sniff/read error, a non-broken-pipe output/flush error, or stderr write
   failure. `2` wins even if matches were already printed.
 - Invalid pattern and CLI usage are detected before any file is searched or any
-  match output is written. clap usage errors exit 2 by clap’s behavior.
-- Per-file and traversal errors: print `minigrep: PATH: …`-style diagnostic to
-  stderr, record that an error occurred, and continue with remaining files. One
-  unreadable file never aborts the run. Diagnostics are for humans; tests assert
-  on exit codes and on stable substrings, not exact OS error text.
-- Output errors are different: if stdout is broken (other than the quiet broken-
-  pipe case), further output is pointless, so stop the run, record it, exit 2.
+  match output is written. Usage errors (clap parse failures and our operand validation)
+  are rendered by the binary (`cli.rs`), never clap’s default block: exactly two physical lines on stderr,
+  exit 2, stdout empty:
+  `minigrep: REASON`
+  `Usage: minigrep [OPTIONS] [-e] PATTERN PATH...`
+  REASON says what is wrong, one line: for operand validation it is specific — `missing
+  PATTERN and PATH` (no operands), `missing PATH` (only a pattern, or `-e PATTERN` with no
+  paths), `PATTERN must be valid UTF-8`, `'-' (standard input) is not supported; name a file`.
+  For clap parse failures it is the first non-empty line of clap’s error text with a leading
+  leading `error:` prefixes removed (e.g. `unexpected argument '--bogus' found`, `a value is required for
+  '--regexp <PATTERN>' but none was supplied`; if nothing remains, `invalid arguments`); clap’s tips, usage, and `For more information,
+  try '--help'.` lines are dropped, and clap’s derived `Usage:` (which shows raw `<ARGS>...`) is
+  never printed. REASON has control/line-separator characters escaped as in pattern diagnostics
+  and is capped at 160 scalar values with `…`. The usage line is static and identical for every
+  usage error; `[-e] PATTERN PATH...` covers both forms (with `-e`, PATTERN is the option’s value
+  and PATH... the positionals). We do not promise clap’s wording is stable across versions; tests
+  assert our prefix, the static usage line, exit 2, empty stdout, and stable substrings, not clap’s
+  full text. `--help`/`--version` are not errors: clap’s normal output to stdout, exit 0. A stderr
+  write failure while rendering a usage error still exits 2.
+- Pattern errors: exactly one physical line on stderr, exit 2, before any file
+  is searched or any stdout written. Shape (main adds only the `minigrep: ` prefix):
+  `minigrep: invalid pattern "PATTERN": REASON`
+  where PATTERN is an excerpt of the pattern the user supplied (for `-F`, the original
+  string, not the escaped regex): at most 48 Unicode scalar values, then `…` if truncated,
+  wrapped in double quotes with `\\`, `"`, tab/CR/LF and other control or line/paragraph
+  separator characters escaped (`\\n`, `\\r`, `\\t`, `\\u{…}`), so the pattern itself can
+  never break the line. REASON is the regex crate's failure with its multi-line
+  rendering removed: for `Error::Syntax`, the text after the final non-empty line whose
+  trimmed form begins `error:` (the trailing reason, e.g. `unclosed group`); a content-free
+  `error:` line is skipped; if no such line yields text, the last non-empty non-`error:` line,
+  else `regex error`. For any other variant, its Display, trimmed.
+  REASON is sanitized the same way (control characters escaped) and truncated to
+  160 scalar values with `…`. The crate's `regex parse error:` banner, caret art,
+  line-number notes, and its own echo of the pattern are never printed. We do not
+  promise the reason text is stable across regex versions; tests assert our prefix,
+  quoting, one-line shape, and stable substrings such as `unclosed group`, not the
+  crate's full wording. The original `regex::Error` is still preserved as the error source.
+- Per-file errors: exactly one line on stderr of the shape (run adds only the
+  `minigrep: ` prefix) `minigrep: PATH: REASON`. PATH is the operand as named, lossy
+  UTF-8 (existing path rule); REASON is the source `io::Error`’s Display with one trailing
+  ` (os error N)` suffix removed when present (`N` optional `-` then ASCII digits), so
+  `No such file or directory (os error 2)` prints as `No such file or directory`, grep-style.
+  The open/sniff/read/directory kind is typed for classification and tests but is not printed —
+  no `open:`/`read:` category segment; the path and reason are the diagnostic. The directory-
+  operand case synthesizes the reason `Is a directory` (capital I, this exact wording on every
+  platform, not OS-derived, because opening a directory succeeds on Unix), so it prints
+  `minigrep: DIR: Is a directory`. The source error is preserved unchanged (tail included);
+  stripping happens only in Display. Reason text is OS-provided and not stable across platforms;
+  tests assert the prefix/path shape, exact wording only for our synthetic directory reason, and
+  stable substrings plus absence of `(os error` elsewhere — never the errno number. Record that
+  an error occurred and continue with remaining files; one unreadable file never aborts the run.
+  Traversal errors (Stage 2) must follow the same REASON rule when they land.
+
+- Output errors are different in control flow, not in diagnostic wording: if stdout is broken
+  (other than the quiet broken-pipe case), further output is pointless, so stop the run, record
+  it, exit 2. A non-broken-pipe output failure (write or flush; kind not printed) is exactly one
+  physical line on stderr:
+  `minigrep: REASON`
+  with no `output:`/category segment and no path — there is no file this error belongs to — where
+  REASON is the source `io::Error`’s Display put through the same one-trailing-suffix-stripping rule
+  as file REASON (e.g. `Permission denied (os error 13)` prints `Permission denied`). The source error is preserved unchanged, tail included; stripping
+  happens only in Display. Reason wording is OS-provided/not stable; tests assert shape, absence of
+  `(os error`, and stable substrings/kind, never the errno. Broken pipe is not diagnosed at all: no
+  line, quiet stop, exit 0 unless a real error already occurred, then 2 (unchanged). Stderr failure
+  while writing this diagnostic is itself an error and still forces 2.
 - `-v` selects lines that do not match; it is applied after matching, in the
   search layer, not in the regex. Selection is what exit codes reflect.
 
@@ -376,11 +444,12 @@ test through `run()` or deliberately promote one pure piece.
 
 ### Binary (`src/main.rs`)
 
-clap derive `Args` only, mapping to `RunConfig`; lock stdout/stderr; wrap stdout
-in `BufWriter`; call `run`; map `FatalError` to stderr + exit 2 and report to
-`ExitCode`. No matching, walking, formatting, or error classification. If argument
-mapping grows, a binary-side `cli.rs` with unit tests is acceptable, but clap
-stays out of the library. Library never reads argv, never writes process stdout/
+Thin entry point: parse argv via binary-side `cli.rs` (clap derive `Args` only),
+which maps to `RunConfig` and renders usage errors per the Errors contract; help/
+version pass through clap’s own output. `main` locks stdout/stderr, wraps stdout
+in `BufWriter`, calls `run`, maps `FatalError` to stderr + exit 2, report to
+`ExitCode`. No matching, walking, formatting, or error classification in the library;
+clap stays out of it. Library never reads argv, never writes process stdout/
 stderr except through injected writers, never exits.
 
 ## Dependencies
@@ -477,19 +546,24 @@ Build/test only with `--offline`, into `target/`, Rust 1.75.
 
 ## Open questions to resolve before or during review
 
-1. Binary policy details: scan whole binary file vs stop at first selected line;
-   and confirm `PATH: binary file matches` wording/counting as a match.
-2. Broken-pipe exit mapping: confirm “quiet, exit 0 unless a real error already
-   occurred (then 2)” vs another rule.
+Settled for the Stage 1 explicit-file slice (implementation decisions at the
+owner's request, not a reopening of owner-confirmed items): binary policy — scan
+the whole file, report only after clean EOF, exact `PATH: binary file matches`
+wording, counts as a match, read error suppresses that file's report; broken
+pipe — quiet immediate stop, exit 0 unless a real error already occurred, then 2;
+empty pattern — allowed, matches every line; explicit-root symlink to a file is
+searched, root directory symlink is not recursed (a per-file error until Stage 2);
+duplicate file operands are searched twice.
+
+Still open:
+
 3. Skip-list escape hatches: none (fixed contract) vs `--hidden` /
-   `--include-target` / repeatable `--skip`.
-4. Windows hidden behavior: attribute check via std, or document dot-only.
-5. Explicit root symlink to a file: search (proposal) vs reject; root symlink to
-   directory: not recursed (proposal).
-6. Empty pattern: allow and document “matches every line” (and `-v` selects
-   none) vs reject as usage error (exit 2).
+   `--include-target` / repeatable `--skip`. Does not block named-file search;
+   must be settled before Stage 2 recursion behavior is finalized.
+4. Windows hidden behavior: attribute check via std, or document dot-only. Stage 2.
 7. Stdin operand/label if `-` is kept (the prefix rule itself is confirmed).
-8. Whether duplicate file operands are searched twice (proposal) or deduplicated.
+   Not implemented in the Stage 1 slice; the CLI rejects `-` as a PATH operand
+   rather than silently treating it as a filename. Bare `minigrep PATTERN` remains out.
 9. Whether `predicates` stays a direct dev-dependency or is used only through
    assert_cmd.
 
@@ -497,11 +571,10 @@ Build/test only with `--offline`, into `target/`, Rust 1.75.
 
 Not authorization to start; just the intended sequence so review can object.
 
-1. Done: Cargo.toml trimmed to the v1 dependency set; `cargo check --offline
-   --all-targets` and `cargo test --offline` pass on Rust 1.75; lockfile updated
-   offline. Not committed. A Stage 0 skeleton (module files, type shapes, one
-   integration test, no behavior) also exists.
-2. Phase 1: config/matcher/input/output/search + lib run for explicit files,
-   with unit tests; binary wiring; integration tests for exit codes.
-3. Phase 2: walk module + skip predicate + recursion tests.
+1. Done: Cargo.toml trimmed; offline check/tests pass on Rust 1.75.
+2. Done (2026-12-06): Stage 1 explicit-file slice — config/matcher/input/output/
+   search + lib `run` for named files, clap CLI, unit and assert_cmd integration
+   tests. No recursion; directory operands are per-file errors. stdin not taken up.
+3. Phase 2: walk module + skip predicate + recursion tests. Blocked on the still-open
+   skip-list escape-hatch and Windows-hidden Stage 0 items.
 4. Phase 3: only then consider deferred flags/color as separate design updates.
