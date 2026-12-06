@@ -8,12 +8,14 @@ edits to this file first.
 
 Current implementation status (2026-12-06): the Stage 1 explicit-file slice is
 implemented and tested — regex/fixed/case/invert matching, byte lines, binary
-reporting, output formatting, `run`, and the clap CLI for named file operands.
-There is no recursion (directory operands are a per-file error and do not yet
-imply the Stage 2 skip-list contract), and no stdin operand. Several Stage 0
-items were settled for this slice at the owner's request; those decisions are
-marked below and in FEATURES.md. Skip-list escape hatches, Windows hidden
-behavior, stdin, and the predicates dev-dependency remain open.
+reporting, output formatting, `run`, and the clap CLI — stdin is taken up (`-` and
+omitted PATH search standard input), and count mode is taken up (`-c/--count`
+reports selected-line counts instead of lines), and files-with-matches mode is taken
+up (`-l/--files-with-matches` names inputs that have a selection). There is no recursion (directory operands are a per-file error and
+do not yet imply the Stage 2 skip-list contract). Several Stage 0 items were settled
+for this slice at the owner's request; those decisions are marked below and in
+FEATURES.md. Skip-list escape hatches, Windows hidden behavior, and the predicates
+dev-dependency remain open.
 
 Environment constraints that shape every choice:
 
@@ -56,17 +58,22 @@ not compatibility with GNU grep or ripgrep, and not clever defaults.
 Working CLI proposal:
 
 ```text
-minigrep [OPTIONS] PATTERN PATH...
-minigrep [OPTIONS] -e PATTERN PATH...
+minigrep [OPTIONS] PATTERN [PATH...]
+minigrep [OPTIONS] -e PATTERN [PATH...]
 ```
 
 - Default matching is Rust `regex` syntax. `-F` treats the pattern as a fixed
   string; `-i` is case-insensitive; `-v` inverts selection; `-n` prints line
   numbers. `-e/--regexp` exists so patterns beginning with `-` are usable.
-- Later, only if deliberately added: `-w`, `-x`, `-c`, `-l`. Each changes
-  output/selection behavior and needs its own spec and tests.
-- Working proposal, not final: `-` as a PATH operand means standard input; a
-  bare `minigrep PATTERN` with no PATH is not in v1 (avoid blocking on a tty).
+- `-c/--count` reports counts, not lines (see Count mode).
+- `-H/--with-filename` and `-h/--no-filename` force prefixes on/off in lines and count modes
+  (see Prefix overrides); last one wins. `-h` is not help; use `--help`.
+- `-l/--files-with-matches` names inputs that have a selection (see List mode).
+- Later, only if deliberately added: `-w`, `-x`. Each changes output/selection
+  behavior and needs its own spec and tests.
+- PATH may be `-`, meaning standard input. If PATH is omitted, minigrep searches
+  standard input as if a single `-` operand had been given. This is not gated on
+  stdin being a pipe: with a terminal stdin it simply blocks waiting for input.
 
 ### Non-goals for v1
 
@@ -170,8 +177,10 @@ NUL, treat the file as binary.
 
 Decided behavior for the explicit-file slice: do not emit matching line bytes
 (avoid dumping binary into a terminal/pipe). Scan the whole binary file, even
-after a line has been selected, so later read errors are still detected; then,
-if at least one line was selected, emit exactly one report line
+after a line has been selected, so later read errors are still detected; then, in
+lines mode (count mode counts selected lines; list mode names the input and stops
+at the first selection — see those modes), if at least
+one line was selected, emit exactly one report line
 `PATH: binary file matches` (path bytes as for other output, then the literal
 suffix). That report counts as a match for exit purposes. Because the report is
 emitted only after a clean end of file, a read error on a binary file emits no
@@ -182,6 +191,153 @@ still count as matches, but 2 wins.
 Rationale: grep-like “binary file matches” rather than either corrupting the
 terminal or silently treating binary as text. This is detection by NUL only, not
 encoding detection; do not describe it as more.
+
+### Count mode (`-c`/`--count`) (settled 2026-12-06 at the owner's request)
+
+`-c` is an output mode, not a matching or selection change. Selection is exactly
+as in lines mode: `is_match(text) != invert`, applied per line, so `-v` selects the
+lines that do not match and `-c` counts those. Matching still byte-oriented line
+selection; `-n` is accepted but ignored in count mode (no line numbers, no raw line
+bytes, no match text are printed).
+
+After a clean EOF of one input, print exactly one physical line: `N` for a single
+unprefixed input, or `NAME:N` when the prefix rule says prefix (NAME is the PATH as
+given, or `(standard input)` for stdin). `N` is the decimal count of lines selected
+from that input, no padding/sign, followed by `\n`. The count is always printed on a
+clean EOF, including `0`; empty files/stdin print `0` (`-v` on empty input also `0`).
+Count selected *lines*, not matching occurrences: a selected line counts once no
+matter how many times the pattern matches it. Duplicate file operands are searched
+and counted twice, as named; repeated `-` operands each get their own count line in
+operand order, later ones normally `0` because the first drains stdin.
+
+Binary interacts by counting, not reporting: in count mode a binary source is scanned
+to EOF exactly as in lines mode but selected lines are counted like text lines; no raw
+line bytes and no `NAME: binary file matches` report are printed (the report is a
+lines-mode output). Detection/NUL policy otherwise unchanged.
+
+A count is emitted only after that input reaches a clean EOF. Any open, metadata,
+sniff, line/read, or count failure for an input emits no count for that input: the
+error is diagnosed as usual (`minigrep: NAME: REASON`), recorded, and the run
+continues with later operands; earlier count lines stay printed. This mirrors the
+binary report’s clean-EOF rule and avoids presenting a partial scan as an exact
+count. Selections from an input that then fails do not make the report matched;
+the error wins (exit 2) regardless.
+
+Exit codes use the same contract, with count output standing in for line output:
+with no error, exit 0 iff at least one successfully reported count is >0, else 1 —
+printing `0` does not make the run a match. Any real error exits 2 even if other
+inputs reported positive counts. A non-broken-pipe output failure while writing a
+count stops the run (later inputs are not searched, no more counts) and exits 2; a
+broken pipe stops quietly, with no diagnostic, exit 0 unless a real error already
+occurred, then 2; counts already written remain written.
+
+### List mode (`-l`/`--files-with-matches`) (settled 2026-12-06 at the owner's request)
+
+`-l` is an output mode, not a matching or selection change. Selection is exactly as in
+lines mode: `is_match(text) != invert`, applied per line, so `-v` selects the lines that do
+not match and a single such line qualifies the input; an empty input never qualifies.
+`-n` is accepted but ignored (no line numbers are printed).
+
+For each input operand that yields at least one selected line, print exactly its name followed
+by `\n`, then stop that input immediately: no later line is split, matched or reported, no later
+read error is observed, and no binary report or count is produced. The shared buffered reader may
+already hold bytes past the selected line (see buffering below); those bytes are not searched for
+this operand. ‘Stop reading’ is a search boundary, not a promise about how many bytes the buffer
+has pulled from the OS. “The name” is the PATH operand exactly as
+given (path bytes on Unix as for prefixes; lossy elsewhere), or `(standard input)` for stdin.
+List mode always names the source, even for a single file or a single stdin operand: the prefix
+rule does not apply (there is no other text the name could be confused with), and there is no
+`NAME:` decoration, line number, match text, or count — just the name. A filename containing a
+newline is emitted raw and therefore spans output lines; names are not escaped (same bytes rule
+as prefixes).
+
+Report once per *operand occurrence*, not once per distinct file and not deduplicated across the
+run: duplicate PATH operands are searched as usual and each matching occurrence prints its name
+again (so `minigrep -l x f f` prints `f` twice), and repeated `-` operands each print
+`(standard input)` once if what remains of the shared stream yields a selection. Early stop makes
+this observable: the first `-` stops at its first selected line and leaves the remainder — including
+bytes its buffer already holds — unconsumed for that operand, so a later `-` searches that remainder
+and may print `(standard input)` again. An input
+with no selection prints nothing (not a zero, not a placeholder). Output order is operand order;
+within an operand there is only the one name line.
+
+List mode does not sniff for NUL and has no binary policy: binary output has no distinct form here
+(the name is the whole output), and sniffing would only force waiting for 8192 bytes/EOF on a pipe
+before the first selected line could stop the scan. Lines are split and matched exactly as usual,
+invalid UTF-8 included; selected raw line bytes are never printed. This also means there is no
+sniff error class in list mode: a stdin/source read failure surfaces from line reading as a read
+error.
+
+An input is *listed* only when its name line is successfully written. If selection happens but the
+name write fails, that is an output failure (below), not a listed input. If an input fails
+(open/metadata/read/line) before any selection, it prints no name, is diagnosed as usual
+(`minigrep: NAME: REASON`), is recorded, and the run continues with later operands; names already
+printed stay printed. An error after an earlier operand’s name was printed still exits 2. An error
+that would occur only after the first selected line is never seen because the input was abandoned
+at that line.
+
+Exit codes use the same contract, with a written name standing in for a match: with no error, exit
+0 iff at least one input was listed, else 1. Any real error exits 2 even if names were printed. A
+non-broken-pipe output failure while writing a name stops the run (later inputs are not searched)
+and exits 2; a broken pipe stops quietly, no diagnostic, exit 0 unless a real error already
+occurred, then 2; names already written remain written.
+
+`-c` and `-l` are alternative output modes, not composable: passing both is a usage error
+(exactly two lines, exit 2, stdout empty — `minigrep: -c/--count and -l/--files-with-matches are
+mutually exclusive` then the static usage line), never a silent precedence rule. Future output
+modes join this mutual exclusion unless their own design says otherwise.
+
+Repeated `-` and buffering: stdin is one stream shared across operands (see Standard input). List
+mode may leave it unread at early stop, and run keeps one buffered reader across operands so a later
+`-` sees every byte the earlier one did not consume, including bytes already read into the buffer.
+
+### Standard input (settled 2026-12-06 at the owner's request)
+
+The PATH operand `-` means standard input. If no PATH operand is given (with or
+without `-e`), there is one implicit standard-input operand, so `minigrep needle`
+and `minigrep -e needle` both read stdin. There is no tty check or refusal; on a
+terminal this blocks until EOF, as grep does. Pattern and usage errors are still
+detected before any stdin byte is read. A file literally named `-` is reached as
+`./-`; `-` is never treated as a filesystem path.
+
+Standard input is just another byte source. In lines and count modes it goes through
+the same sniff/search path as files: the exact 8192-byte NUL sniff (which on a pipe waits
+for 8192 bytes or EOF before any line is emitted, per the binary policy), then lines mode
+reports after clean EOF and count mode counts selected lines. List mode does not sniff and
+stops searching at the first selected line (see List mode), so on a pipe it can emit a name
+before stdin reaches EOF and leaves the rest unread. All modes share the same lines/CRLF/
+invalid-UTF-8 rules, selection/inversion, and output-error/broken-pipe stopping rules.
+Lines and count modes read stdin to EOF before the next operand is processed; list mode may
+not (early stop), and run keeps one buffered stdin reader across operands so later `-` operands
+see every byte earlier ones did not consume, including bytes already buffered. Sniff/read
+failures are per-source errors exactly like file failures: diagnosed, recorded, and the run
+continues with later operands; output from earlier inputs still counts, but exit 2 wins;
+a failing stdin emits no count (count mode), no binary report (lines mode), and no name unless
+it was already listed (list mode).
+
+Stdin has no path, so its display label is the fixed grep-style `(standard input)`.
+That label is used for the match prefix, for the binary report
+(`(standard input): binary file matches`), for list-mode name lines (just
+`(standard input)`), and for diagnostics
+(`minigrep: (standard input): REASON`, with the usual plain-reason rule). A single
+stdin operand — including the implicit one from an omitted PATH — prints no prefix by default
+in lines/count modes (`-n` prints `LINE:TEXT`; `-c` prints `N`); `-H` forces the label as prefix
+(`(standard input):TEXT`, `(standard input):N`) and `-h` suppresses prefixes even among multiple
+operands; list mode always prints the label itself. The binary report
+still names stdin because a pathless report would not say which source matched.
+The label is a display name, not a path; a real file named `(standard input)`
+prints the same bytes and is not distinguished.
+
+Prefix selection uses the effective operand list: the PATH operands as given, or
+one implicit stdin operand when PATH is omitted. By default it is decided once up front from
+that list, never from what stdin turns out to contain; `-H`/`-h` override it (see Prefix overrides). `-` is not stat'ed and is
+never a directory. Multiple `-` operands share the one stdin stream: they are
+processed in operand order, and each later `-` reads only what remains. Lines and
+count modes read to EOF or error, so later operands normally see nothing (lines: no
+report; count: `0`). List mode stops an operand at its first selected line, so an
+earlier `-` may leave a remainder for a later one, which can then list `(standard input)` too. Stdin is not buffered to memory to make a later `-`
+re-read it; the Stage 1 “duplicates are searched twice” rule applies to files,
+which can be reopened, not to stdin, which cannot.
 
 ## Traversal
 
@@ -236,7 +392,8 @@ the fixed list is simply the documented v1 contract.
   stable order. Accept the per-directory sorting cost; no parallelism.
 - Multiple PATH operands are processed in command-line order, each recursively
   sorted. Stage 1 slice decision: duplicate file operands are searched twice, as
-  named, and may print duplicate matches; they are not deduplicated.
+  named, and may print duplicate matches; they are not deduplicated. Repeated `-`
+  operands are the exception: they share the one stdin stream (see Standard input).
 - Traversal and per-file errors never abort the run; see errors/exit codes.
 - A file that disappears between traversal and open is a per-file error (exit 2),
   not a panic and not a silent skip.
@@ -282,21 +439,44 @@ semantic for now; switching is a design change, not a refactor detail.
 
 The prefix rule is owner-confirmed; the rest are working proposals.
 
-- Prefix rule (owner-confirmed): prefix matches with the path when there is more than one PATH
-  operand or any operand is a directory (i.e. recursion may yield multiple
-  files); a single explicit file prints no path, including with `-n`
-  (GNU-style `LINE:TEXT`). Recursive/multi output is `PATH:LINE:TEXT` with `-n`
-  and `PATH:TEXT` without. This is decided once up front from the operands, not
-  from how many files happen to be found.
+- Prefix rule (owner-confirmed, extended to stdin 2026-12-06, overrides added
+  2026-12-06 at the owner’s request): by default — no prefix flag — prefix lines/count
+  output with the source name when there is more than one effective operand or any operand
+  is a directory (i.e. recursion may yield multiple files). Effective operands are the
+  PATH operands as given, or one implicit stdin operand when PATH is omitted. A single
+  explicit file or single stdin operand prints no prefix by default, including with `-n`
+  (GNU-style `LINE:TEXT`). Recursive/multi output is `NAME:LINE:TEXT` with `-n` and
+  `NAME:TEXT` without. Count mode prints `NAME:N` under the same rule (`N` unprefixed).
+  List mode is exempt: it always prints just the name (no prefix rule, no decoration),
+  and ignores the prefix flags below. NAME is the PATH as given or `(standard input)` for stdin.
+  This is decided once up front from the operands and flags, not from how many files happen
+  to be found or whether stdin has bytes.
+- Prefix overrides (`-H`/`--with-filename`, `-h`/`--no-filename`), lines and count modes
+  including stdin: `-H` forces prefixes on, even for a single file or single/implicit stdin
+  operand (`(standard input):TEXT`, `(standard input):LINE:TEXT` with `-n`,
+  `(standard input):N` with `-c`). `-h` forces prefixes off, even with multiple operands or a
+  directory operand: lines print bare `TEXT`/`LINE:TEXT`, counts print bare `N`, and output from
+  different inputs is indistinguishable by design. If both flags are given, the one appearing
+  last on the command line wins (grep-style, including within a combined short-flag group such
+  as `-Hh`/`-hH`); this is not a usage error. Overrides are per-run, decided once up front; they
+  do not change selection, error classification, exit codes, or which operands are searched.
+  They have no effect in list mode (always names) and do not affect the binary report (below)
+  or diagnostics: a per-source error is always `minigrep: NAME: REASON` and a directory operand
+  still errors, whether or not prefixes are suppressed. `-h` is no longer a help flag; `--help`
+  remains the only help invocation (stdout, exit 0).
 - Separators are `:`. Paths are emitted as bytes on Unix (`OsStrExt`), lossy
   UTF-8 elsewhere; document the difference rather than pretend paths are UTF-8.
-- Line numbers are 1-based, counted per file, including lines not selected.
-- Output the original line bytes. Append `\n` only when the final line of a file
-  lacks one, so matches never run together or leave the terminal mid-line.
-- Binary report always names the file, even for a single explicit file
-  (grep-style; a pathless “binary file matches” would not say which file):
-  `PATH: binary file matches`. This is independent of the match-prefix rule;
-  exact wording is part of the contract and must be tested.
+- Line numbers are 1-based, counted per file, including lines not selected. `-n` has
+  no effect in count or list mode.
+- Output the original line bytes in lines mode. Append `\n` only when the final line of a file
+  lacks one, so matches never run together or leave the terminal mid-line. Count mode prints
+  one `[NAME:]N\n` per clean-EOF input; list mode prints one `NAME\n` per listed operand.
+- Binary report (lines mode only; count and list modes never print it) always names the
+  source, even for a single explicit file or stdin and even under `-h`
+  (grep-style; a pathless “binary file matches” would not say which source):
+  `PATH: binary file matches`, with stdin named `(standard input)`. This is
+  independent of the match-prefix rule and of its overrides; exact wording is part of the
+  contract and must be tested.
 - Stdout is buffered/locked by the caller; per-line code must not flush. Color,
   if ever added, belongs only in the output layer.
 - Broken pipe (owner decision “stop quietly”; Stage 1 slice mapping chosen at
@@ -312,33 +492,36 @@ The prefix rule is owner-confirmed; the rest are working proposals.
 
 Owner-confirmed contract (grep-like).
 
-- `0`: at least one line was selected/output, or a binary file reported a match.
-- `1`: no line selected anywhere and no error occurred.
+- `0`: lines mode — at least one line was written, or a binary file reported a
+  match; count mode — at least one input reported a clean-EOF count >0; list mode —
+  at least one input's name was written.
+- `1`: none of those anywhere and no error occurred (zero counts may have been printed).
 - `2`: any error occurred — invalid pattern/CLI usage, traversal error, file
   open/sniff/read error, a non-broken-pipe output/flush error, or stderr write
   failure. `2` wins even if matches were already printed.
-- Invalid pattern and CLI usage are detected before any file is searched or any
-  match output is written. Usage errors (clap parse failures and our operand validation)
+- Invalid pattern and CLI usage are detected before any file is searched, any
+  stdin byte is read, or any match output is written. Usage errors (clap parse failures and our operand validation)
   are rendered by the binary (`cli.rs`), never clap’s default block: exactly two physical lines on stderr,
   exit 2, stdout empty:
   `minigrep: REASON`
-  `Usage: minigrep [OPTIONS] [-e] PATTERN PATH...`
+  `Usage: minigrep [OPTIONS] [-e] PATTERN [PATH...]`
   REASON says what is wrong, one line: for operand validation it is specific — `missing
-  PATTERN and PATH` (no operands), `missing PATH` (only a pattern, or `-e PATTERN` with no
-  paths), `PATTERN must be valid UTF-8`, `'-' (standard input) is not supported; name a file`.
+  PATTERN` (no operands, or only flags, or a missing `-e` value caught by clap first),
+  `PATTERN must be valid UTF-8`, and `-c/--count and -l/--files-with-matches are
+  mutually exclusive` when both output-mode flags are given. Omitting PATH is not an error. `-` is a valid operand.
   For clap parse failures it is the first non-empty line of clap’s error text with a leading
   leading `error:` prefixes removed (e.g. `unexpected argument '--bogus' found`, `a value is required for
   '--regexp <PATTERN>' but none was supplied`; if nothing remains, `invalid arguments`); clap’s tips, usage, and `For more information,
   try '--help'.` lines are dropped, and clap’s derived `Usage:` (which shows raw `<ARGS>...`) is
   never printed. REASON has control/line-separator characters escaped as in pattern diagnostics
   and is capped at 160 scalar values with `…`. The usage line is static and identical for every
-  usage error; `[-e] PATTERN PATH...` covers both forms (with `-e`, PATTERN is the option’s value
-  and PATH... the positionals). We do not promise clap’s wording is stable across versions; tests
+  usage error; `[-e] PATTERN [PATH...]` covers both forms (with `-e`, PATTERN is the option’s value
+  and PATH... the optional positionals). We do not promise clap’s wording is stable across versions; tests
   assert our prefix, the static usage line, exit 2, empty stdout, and stable substrings, not clap’s
   full text. `--help`/`--version` are not errors: clap’s normal output to stdout, exit 0. A stderr
   write failure while rendering a usage error still exits 2.
 - Pattern errors: exactly one physical line on stderr, exit 2, before any file
-  is searched or any stdout written. Shape (main adds only the `minigrep: ` prefix):
+  is searched, any stdin byte is read, or any stdout written. Shape (main adds only the `minigrep: ` prefix):
   `minigrep: invalid pattern "PATTERN": REASON`
   where PATTERN is an excerpt of the pattern the user supplied (for `-F`, the original
   string, not the escaped regex): at most 48 Unicode scalar values, then `…` if truncated,
@@ -355,9 +538,9 @@ Owner-confirmed contract (grep-like).
   promise the reason text is stable across regex versions; tests assert our prefix,
   quoting, one-line shape, and stable substrings such as `unclosed group`, not the
   crate's full wording. The original `regex::Error` is still preserved as the error source.
-- Per-file errors: exactly one line on stderr of the shape (run adds only the
-  `minigrep: ` prefix) `minigrep: PATH: REASON`. PATH is the operand as named, lossy
-  UTF-8 (existing path rule); REASON is the source `io::Error`’s Display with one trailing
+- Per-file/per-source errors: exactly one line on stderr of the shape (run adds only the
+  `minigrep: ` prefix) `minigrep: NAME: REASON`. NAME is the PATH operand as named, lossy
+  UTF-8 (existing path rule), or `(standard input)` for stdin; REASON is the source `io::Error`’s Display with one trailing
   ` (os error N)` suffix removed when present (`N` optional `-` then ASCII digits), so
   `No such file or directory (os error 2)` prints as `No such file or directory`, grep-style.
   The open/sniff/read/directory kind is typed for classification and tests but is not printed —
@@ -384,7 +567,11 @@ Owner-confirmed contract (grep-like).
   line, quiet stop, exit 0 unless a real error already occurred, then 2 (unchanged). Stderr failure
   while writing this diagnostic is itself an error and still forces 2.
 - `-v` selects lines that do not match; it is applied after matching, in the
-  search layer, not in the regex. Selection is what exit codes reflect.
+  search layer, not in the regex. Exit codes reflect what was *reported*: lines
+  mode — a line was written or a binary report printed; count mode — a clean-EOF
+  count >0 was written; list mode — a name was written (see those modes). A failing
+  input reports neither for itself unless it already did; output already written
+  still counts, and the error wins regardless.
 
 Errors are typed, not stringly-typed and not `anyhow`: pattern compilation,
 walk, per-file (open/sniff/read), and output are distinct types carrying path
@@ -398,8 +585,8 @@ outside main; no error is converted to a panic in normal operation.
 Owner-approved split. Dependency direction:
 
 ```text
-main.rs ──▶ lib::run(config, stdout, stderr) -> Result<RunReport, FatalError>
-               └─ run.rs: orchestration, aggregation, path-display decision
+main.rs ──▶ lib::run(config, stdin, stdout, stderr) -> Result<RunReport, FatalError>
+               └─ run.rs: orchestration, aggregation, display-name/prefix decision
                     ├─ walk.rs   (only module using walkdir)
                     ├─ search.rs (selection, invert, binary policy)
                     │    ├─ matcher.rs (bytes::Regex only)
@@ -418,7 +605,8 @@ Public surface kept minimal: `RunConfig` (and sub-configs), `RunReport`,
 `FatalError`, `run`. Everything else `pub(crate)`/private so internals can
 change. Modules:
 
-- `config.rs`: plain `PatternSpec`, `SearchConfig`, `WalkConfig`, `RunConfig`.
+- `config.rs`: plain `PatternSpec`, `SearchConfig`, `WalkConfig`, `OutputMode`
+  (`Lines`|`Count`|`FilesWithMatches`; output reporting, not matching), `RunConfig`.
   No clap, no walkdir, no writers.
 - `matcher.rs`: build/match only. `Matcher(bytes::Regex)`; invert not here.
 - `input.rs`: `LineBuffer` reusing one Vec, yielding borrowed `Line { number,
@@ -428,13 +616,22 @@ change. Modules:
   `Walker` chaining per-root sorted walkdir iterators, pruning via
   `filter_entry`, converting walkdir errors into our `WalkError`. Yields paths,
   not walkdir types.
-- `search.rs`: `search_reader`/`search_file`; selection `is_match != invert`;
-  binary policy; returns stats, classifies file vs output errors.
+- `search.rs`: one buffered-input entry point. Lines/count sniff (stdin chains the
+  sniff prefix ahead of the remaining reader); list mode does not sniff. `search_file`
+  opens first; run passes its one stdin BufReader in. Selection `is_match != invert`;
+  per-mode reporting (lines/binary report after clean EOF; one count after clean EOF;
+  or, in list mode, write the name and return at the first selection); returns stats,
+  classifies file/source vs output errors.
 - `output.rs`: exact bytes: prefix, line number, separator, raw line, missing
-  newline, binary report. No flushing.
+  newline, binary report, count line, list-mode name line. No flushing.
 - `error.rs`: typed errors + Display, broken-pipe helper.
-- `run.rs`: compile matcher first; decide path display once; buffer stdout;
-  iterate; aggregate `RunReport { matched_any, had_error, output_error }`;
+- `run.rs`: compile matcher first; decide display/prefix once from the effective
+  operands (omitted PATH ⇒ one implicit stdin operand; `-` is never stat'ed);
+  buffer stdout; iterate, reading stdin through the injected reader for `-`;
+  aggregate `RunReport { matched_any, had_error, output_error }`;
+  run keeps one BufReader for stdin across operands (required for list mode's early
+  stop: a later `-` must see bytes an earlier one buffered but did not consume);
+  aggregate `RunReport { matched_any, had_error, output_error }`;
   `RunReport::exit_code()` encodes the contract including broken pipe.
 
 Do not add a `SearchSink` trait/event enum now: generic `Write` plus direct
@@ -446,11 +643,11 @@ test through `run()` or deliberately promote one pure piece.
 
 Thin entry point: parse argv via binary-side `cli.rs` (clap derive `Args` only),
 which maps to `RunConfig` and renders usage errors per the Errors contract; help/
-version pass through clap’s own output. `main` locks stdout/stderr, wraps stdout
-in `BufWriter`, calls `run`, maps `FatalError` to stderr + exit 2, report to
-`ExitCode`. No matching, walking, formatting, or error classification in the library;
-clap stays out of it. Library never reads argv, never writes process stdout/
-stderr except through injected writers, never exits.
+version pass through clap’s own output. `main` locks stdin/stdout/stderr, wraps stdout
+in `BufWriter`, calls `run` with the stdin lock, maps `FatalError` to stderr + exit 2,
+report to `ExitCode`. No matching, walking, formatting, or error classification in the
+library; clap stays out of it. Library never reads argv or process stdin directly,
+never writes process stdout/stderr except through injected writers, never exits.
 
 ## Dependencies
 
@@ -511,11 +708,35 @@ Before implementation is considered done:
   per contract, output error stops traversal, aggregation.
 - Integration tests (`assert_cmd` + `tempfile`): match/no-match exit 0/1; invalid
   regex and missing path exit 2; mixed case — one file matches, another is
-  unreadable — prints matches but exits 2; `-v` selects non-matching lines;
+  unreadable — prints matches but exits 2; on Unix this is exercised for real, not via mock
+  readers: a chmod-000 regular file and a file under a chmod-000 directory (both proven unreadable
+  to the test uid before the run), missing and denied operands in first/middle/last position, in
+  lines, `-c` and `-l` modes, asserting the exact stderr bytes (`minigrep: PATH: Permission denied\n`
+  / `...: No such file or directory\n`), exit 2, and that good operands before and after the bad one
+  (and stdin after it) are still searched and reported; `-v` selects non-matching lines;
   recursion skips hidden entries and target dirs but searches explicitly named
   ones; file named target searched; output order stable across runs; multiple
   operands prefix correctly; binary file does not spew raw bytes; final line
-  without newline.
+  without newline. Stdin: no-PATH and `-` read the injected stdin (match/no-match
+  → 0/1, `-v`, `-n`, CRLF/invalid bytes, binary report label, unterminated final
+  line); single stdin prints no prefix; stdin among multiple operands and repeated
+  `-` prefix with `(standard input)`; stdin read/sniff error → one plain diagnostic +
+  exit 2 with matches preserved; pattern/usage error reads no stdin; empty stdin → 1;
+  broken pipe while writing stops reading stdin. Count mode: single/prefixed `N`/`NAME:N`
+  incl. stdin label; always-printed zero counts (empty, `-v`, later repeated `-`) and exit 1
+  when all zero; multiple selected matches on one line count once; binary counted with no report;
+  `-n` ignored; read/sniff/open error emits no count for that input but later inputs still print
+  theirs and exit 2; broken pipe while writing a count stops quietly; output error stops the run.
+  List mode: always-name output incl. stdin label and single-operand case; duplicate operands and
+  repeated `-` report per occurrence (early stop leaves remainder observable); `-v` listing a
+  non-matching line; binary input listed with no report/sniff; first selection stops reads (later
+  errors never observed, asserted with a fail-after-selection reader); read error before any
+  selection emits no name but later inputs still list; error after an earlier listed input still
+  exits 2; broken pipe while writing a name stops quietly; names are raw bytes + `\n`.
+  Prefix overrides: `-H` forces prefixes for a single file/stdin (incl. `-n`, count, binary stdin label);
+  `-h` suppresses them for multiple files/stdin/directory operand (lines bare, counts bare, repeats indistinguishable);
+  last-wins both orders incl. combined short groups; list mode ignores both; binary report still names under `-h`;
+  diagnostics still name under `-h`; decision up front (override needs no directory stat).
 - A fixture like `b"ok\nbad:\xff\xfe\nafter\n"` must assert which lines are
   searched/printed and that later valid lines still match; this is the regression
   that motivated bytes.
@@ -553,7 +774,14 @@ wording, counts as a match, read error suppresses that file's report; broken
 pipe — quiet immediate stop, exit 0 unless a real error already occurred, then 2;
 empty pattern — allowed, matches every line; explicit-root symlink to a file is
 searched, root directory symlink is not recursed (a per-file error until Stage 2);
-duplicate file operands are searched twice.
+duplicate file operands are searched twice (stdin excepted: repeated `-` shares the
+one stream); stdin — `-` and omitted PATH both read stdin with no tty gate, labeled
+`(standard input)` for prefix/binary/diagnostics, single stdin unprefixed (see Standard input);
+count mode — `-c/--count` reports selected-line counts after clean EOF, zero counts printed,
+binary counted not reported, errors suppress that input’s count, exit by positive reported count
+(see Count mode); prefix overrides — `-H/--with-filename` forces prefixes (incl. single stdin), `-h/--no-filename` suppresses them (incl. multiple/directory), last flag wins, lines/count only (list exempt), binary report and diagnostics unaffected (see Prefix overrides); list mode — `-l/--files-with-matches` names each operand that selects ≥1 line
+once, stops searching it at the first selection, always names (no prefix rule), no sniff/binary policy,
+errors before selection emit no name, exit by listed input (see List mode).
 
 Still open:
 
@@ -561,9 +789,6 @@ Still open:
    `--include-target` / repeatable `--skip`. Does not block named-file search;
    must be settled before Stage 2 recursion behavior is finalized.
 4. Windows hidden behavior: attribute check via std, or document dot-only. Stage 2.
-7. Stdin operand/label if `-` is kept (the prefix rule itself is confirmed).
-   Not implemented in the Stage 1 slice; the CLI rejects `-` as a PATH operand
-   rather than silently treating it as a filename. Bare `minigrep PATTERN` remains out.
 9. Whether `predicates` stays a direct dev-dependency or is used only through
    assert_cmd.
 
@@ -574,7 +799,17 @@ Not authorization to start; just the intended sequence so review can object.
 1. Done: Cargo.toml trimmed; offline check/tests pass on Rust 1.75.
 2. Done (2026-12-06): Stage 1 explicit-file slice — config/matcher/input/output/
    search + lib `run` for named files, clap CLI, unit and assert_cmd integration
-   tests. No recursion; directory operands are per-file errors. stdin not taken up.
+   tests. No recursion; directory operands are per-file errors.
+2a. Done (2026-12-06): stdin taken up — `-` operand and omitted-PATH implicit stdin,
+   `(standard input)` label, prefix/binary/diagnostic rules, injected-stdin `run`.
+2b. Done (2026-12-06): count mode taken up — `-c/--count`, selected-line counts with
+   the prefix rule, zero counts printed after clean EOF, binary counted not reported,
+   errors suppress that input’s count.
+2c. Done (2026-12-06): list mode taken up — `-l/--files-with-matches`, name each operand with a
+   selection once, early stop at first selection, always-name output, no sniff/binary policy.
+2d. Done (2026-12-06): prefix overrides taken up — `-H/--with-filename` forces prefixes,
+   `-h/--no-filename` suppresses them (last wins), lines/count incl. stdin; list exempt;
+   report/diagnostics unaffected.
 3. Phase 2: walk module + skip predicate + recursion tests. Blocked on the still-open
    skip-list escape-hatch and Windows-hidden Stage 0 items.
 4. Phase 3: only then consider deferred flags/color as separate design updates.

@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use crate::input::Line;
+use crate::config::OutputMode;
 
 /// Path bytes as the filesystem holds them on Unix; lossy UTF-8 elsewhere.
 fn path_bytes(path: &Path) -> Vec<u8> {
@@ -18,20 +19,32 @@ fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-/// Formats one file's lines. The display decision is made before searching.
+/// Formats one input's output. The display and mode decisions are made before searching.
 pub(crate) struct OutputFormatter {
     path: Vec<u8>,
     show_prefix: bool,
     line_numbers: bool,
+    mode: OutputMode,
 }
 
 impl OutputFormatter {
-    pub(crate) fn new(path: &Path, show_prefix: bool, line_numbers: bool) -> Self {
+    pub(crate) fn new(
+        path: &Path,
+        show_prefix: bool,
+        line_numbers: bool,
+        mode: OutputMode,
+    ) -> Self {
         Self {
             path: path_bytes(path),
             show_prefix,
             line_numbers,
+            mode,
         }
+    }
+
+    /// Reporting mode; search uses it to choose lines/binary report vs count.
+    pub(crate) fn mode(&self) -> OutputMode {
+        self.mode
     }
 
     /// `[PATH:][LINE:]` followed by the original line bytes; append `\n` only
@@ -53,6 +66,28 @@ impl OutputFormatter {
             out.write_all(b"\n")?;
         }
         Ok(())
+    }
+
+    /// List mode: `NAME\n` — just the source name, no prefix rule, no separator
+    /// suffix, no line number. Raw path bytes, unescaped (same rule as prefixes);
+    /// stdin's name is `(standard input)`.
+    pub(crate) fn write_name<W: Write + ?Sized>(&self, out: &mut W) -> io::Result<()> {
+        out.write_all(&self.path)?;
+        out.write_all(b"\n")
+    }
+
+    /// Count mode: `[NAME:]N\n`. Uses the match-prefix rule (unlike the binary
+    /// report, a lone count needs no source name); line numbers never appear.
+    pub(crate) fn write_count<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        count: u64,
+    ) -> io::Result<()> {
+        if self.show_prefix {
+            out.write_all(&self.path)?;
+            out.write_all(b":")?;
+        }
+        writeln!(out, "{count}")
     }
 
     /// Always names the file, independent of the match-prefix rule.
@@ -78,7 +113,7 @@ mod tests {
     }
 
     fn render(path: &Path, prefix: bool, numbers: bool, raw: &[u8]) -> Vec<u8> {
-        let formatter = OutputFormatter::new(path, prefix, numbers);
+        let formatter = OutputFormatter::new(path, prefix, numbers, OutputMode::Lines);
         let mut out = Vec::new();
         formatter.write_line(&mut out, &line(7, raw)).unwrap();
         out
@@ -132,13 +167,84 @@ mod tests {
     }
 
     #[test]
+    fn count_line_is_n_or_name_n_and_never_has_line_number() {
+        // Line numbers are a lines-mode option; count mode ignores them even if set.
+        for (prefix, numbers, expected) in [
+            (false, false, b"7\n".as_slice()),
+            (false, true, b"7\n".as_slice()),
+            (true, false, b"f.txt:7\n".as_slice()),
+            (true, true, b"f.txt:7\n".as_slice()),
+        ] {
+            let f = OutputFormatter::new(Path::new("f.txt"), prefix, numbers, OutputMode::Count);
+            let mut out = Vec::new();
+            f.write_count(&mut out, 7).unwrap();
+            assert_eq!(out, expected);
+        }
+        // Zero is a real count line, not an omission.
+        let f = OutputFormatter::new(Path::new("e"), false, true, OutputMode::Count);
+        let mut out = Vec::new();
+        f.write_count(&mut out, 0).unwrap();
+        assert_eq!(out, b"0\n");
+        // u64 max prints in full, no padding/sign.
+        let f = OutputFormatter::new(Path::new("e"), true, false, OutputMode::Count);
+        let mut out = Vec::new();
+        f.write_count(&mut out, u64::MAX).unwrap();
+        assert_eq!(out, b"e:18446744073709551615\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn count_prefix_uses_path_bytes_like_line_prefix() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(&[b'f', 0xff]));
+        let f = OutputFormatter::new(path, true, false, OutputMode::Count);
+        let mut out = Vec::new();
+        f.write_count(&mut out, 3).unwrap();
+        assert_eq!(out, [b'f', 0xff, b':', b'3', b'\n']);
+    }
+
+    #[test]
     fn binary_report_always_names_file() {
         for prefix in [false, true] {
-            let formatter = OutputFormatter::new(Path::new("b.bin"), prefix, false);
+            let formatter = OutputFormatter::new(Path::new("b.bin"), prefix, false, OutputMode::Lines);
             let mut out = Vec::new();
             formatter.write_binary_report(&mut out).unwrap();
             assert_eq!(out, b"b.bin: binary file matches\n");
         }
+    }
+
+    #[test]
+    fn list_name_is_bare_path_regardless_of_prefix_and_line_numbers() {
+        // The prefix rule and -n do not apply: list mode always just names the source.
+        for prefix in [false, true] {
+            for numbers in [false, true] {
+                let f = OutputFormatter::new(
+                    Path::new("dir/f.txt"),
+                    prefix,
+                    numbers,
+                    OutputMode::FilesWithMatches,
+                );
+                let mut out = Vec::new();
+                f.write_name(&mut out).unwrap();
+                assert_eq!(out, b"dir/f.txt\n");
+            }
+        }
+        // A filename containing a newline is emitted raw, not escaped.
+        let f = OutputFormatter::new(Path::new("a\nb"), true, true, OutputMode::FilesWithMatches);
+        let mut out = Vec::new();
+        f.write_name(&mut out).unwrap();
+        assert_eq!(out, b"a\nb\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_name_uses_path_bytes_like_prefixes() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(&[b'f', 0xff, b'\n']));
+        let f = OutputFormatter::new(path, false, false, OutputMode::FilesWithMatches);
+        let mut out = Vec::new();
+        f.write_name(&mut out).unwrap();
+        assert_eq!(out, [b'f', 0xff, b'\n', b'\n']);
     }
 
     #[cfg(unix)]

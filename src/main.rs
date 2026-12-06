@@ -27,13 +27,15 @@ fn main() -> ExitCode {
         }
     };
 
+    let stdin = io::stdin();
+    let stdin_lock = stdin.lock();
     let stdout = io::stdout();
     let stdout_lock = stdout.lock();
     let mut writer = BufWriter::new(stdout_lock);
     let stderr = io::stderr();
     let mut stderr_lock = stderr.lock();
 
-    match run(&config, &mut writer, &mut stderr_lock) {
+    match run(&config, stdin_lock, &mut writer, &mut stderr_lock) {
         Ok(report) => ExitCode::from(report.exit_code() as u8),
         Err(error) => {
             let _ = writeln!(stderr_lock, "minigrep: {error}");

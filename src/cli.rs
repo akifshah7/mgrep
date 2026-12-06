@@ -6,10 +6,10 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Parser;
-use minigrep::{PatternSpec, RunConfig, SearchConfig, WalkConfig};
+use minigrep::{OutputMode, PatternSpec, PrefixMode, RunConfig, SearchConfig, WalkConfig};
 
 /// The one usage line printed for every usage error; also overrides clap's help usage.
-pub(crate) const USAGE_LINE: &str = "Usage: minigrep [OPTIONS] [-e] PATTERN PATH...";
+pub(crate) const USAGE_LINE: &str = "Usage: minigrep [OPTIONS] [-e] PATTERN [PATH...]";
 
 /// Reason excerpt cap, matching the pattern-diagnostic contract.
 const REASON_EXCERPT_CHARS: usize = 160;
@@ -18,30 +18,73 @@ const REASON_EXCERPT_CHARS: usize = 160;
 #[command(
     name = "minigrep",
     version,
-    override_usage = "minigrep [OPTIONS] [-e] PATTERN PATH...",
-    about = "Search named files for a pattern and print matching lines",
-    long_about = "Search named files for a pattern and print matching lines.\n\n\
+    override_usage = "minigrep [OPTIONS] [-e] PATTERN [PATH...]",
+    // -h is the no-filename override (grep-style), not help; --help remains.
+    disable_help_flag = true,
+    about = "Search files or standard input for a pattern",
+    long_about = "Search named files, or standard input, for a pattern. Output modes: by \
+                  default prints each selected line; with -c/--count it instead prints \
+                  one count per input of how many lines were selected; with \
+                  -l/--files-with-matches it prints just the name of each input that \
+                  selects at least one line, then stops searching that input. -c and -l \
+                  are mutually exclusive.\n\n\
                   PATTERN is Rust regex syntax by default (linear-time; no \
                   backreferences or look-around). -F treats it as a fixed string, \
                   -i matches case-insensitively (Unicode-aware), -v selects lines \
-                  that do not match, -n prints 1-based line numbers. An empty \
-                  pattern matches every line (with -v, none are selected).\n\n\
+                  that do not match, -n prints 1-based line numbers (ignored with \
+                  -c/-l). An empty pattern matches every line (with -v, none are \
+                  selected).\n\n\
+                  With no PATH, or with '-' as a PATH, standard input is searched \
+                  (no tty check: a terminal stdin blocks until EOF). Stdin is named \
+                  '(standard input)' in prefixed output, binary reports, count \
+                  prefixes, list-mode name lines and errors. Repeated '-' operands \
+                  share the one stdin stream: -c reads it to EOF and later ones \
+                  print 0; -l may stop at the first selected line and leave the \
+                  remainder for a later '-'.\n\n\
                   Matches are bytes: file contents need not be UTF-8, and matching \
-                  lines are printed exactly as read (CRLF preserved). A file whose \
-                  first 8192 bytes contain NUL is binary: no line bytes are printed; \
-                  if any line is selected the single report 'PATH: binary file matches' \
-                  is printed and counts as a match.\n\n\
-                  This build searches named files only; directory operands are an \
-                  error and there is no recursive skip-list behavior yet. '-' as a \
-                  PATH is rejected; standard input is not supported. Multiple PATH \
-                  operands are searched in order and prefix every match with PATH; \
-                  a single file operand prints no prefix. Duplicate operands are \
-                  searched twice.\n\n\
-                  Exit codes: 0 = at least one line selected/reported; 1 = none and no \
-                  error; 2 = any error (invalid pattern or usage, file, output, or \
-                  stderr failure), even if matches were printed. A broken pipe stops \
-                  the search quietly: exit 0 unless a real error already occurred, then 2.",
-    after_help = "Examples:\n  minigrep needle haystack.txt\n  minigrep -n -i 'error|warn' log.txt other.log\n  minigrep -F 'a.c+' literal.txt\n  minigrep -e -leading-dash file.txt"
+                  lines are printed exactly as read (CRLF preserved). A source whose \
+                  first 8192 bytes contain NUL is binary: in lines mode no line \
+                  bytes are printed and, if any line is selected, the single report \
+                  'NAME: binary file matches' is printed and counts as a match; with \
+                  -c binary sources are counted like text and no report is printed; \
+                  -l does not sniff and stops at the first selection, printing just \
+                  the name.\n\n\
+                  With -c, after an input reaches a clean EOF exactly one line is \
+                  printed: 'N' for a single input, or 'NAME:N' when multiple \
+                  inputs/directories require prefixes. N counts selected lines (with \
+                  -v, the non-matching ones), not occurrences, and is printed even \
+                  when 0. An input that fails emits no count; other inputs still \
+                  report theirs, and the error exits 2.\n\n\
+                  With -l, an input that selects at least one line has its name \
+                  printed exactly once and is then abandoned: 'NAME' (the PATH as \
+                  given, or '(standard input)' for stdin), no prefix rule, no line \
+                  number, no match text, even for a single input. Duplicate operands \
+                  print once per occurrence. Inputs with no selection print nothing. \
+                  An input that fails before any selection prints no name; other \
+                  inputs still report, and the error exits 2.\n\n\
+                  This build does not recurse; directory operands are an error and there \
+                  is no recursive skip-list behavior yet. Operands are searched in \
+                  order. By default lines/count prefix with NAME when there are \
+                  multiple operands or any directory operand, and print no prefix \
+                  for a single file/stdin (-n gives LINE:TEXT). -H forces prefixes \
+                  on even for a single input (stdin becomes '(standard input):...', \
+                  counts '(standard input):N'); -h forces them off even for multiple \
+                  inputs/directories (bare lines/counts, indistinguishable by design). \
+                  If both are given the last on the command line wins. List mode \
+                  ignores both (always just the name); the binary report and \
+                  diagnostics always name the source regardless. Duplicate file \
+                  operands are searched twice.\n\n\
+                  Exit codes: 0 = at least one line printed, a binary report printed, \
+                  at least one input reported a count >0 (with -c), or at least one \
+                  input's name was printed (with -l); 1 = none and no error; 2 = any \
+                  error (invalid pattern or usage, file/stdin, output, or stderr \
+                  failure), even if matches/counts/names were printed. A broken pipe \
+                  stops the search quietly: exit 0 unless a real error already occurred, \
+                  then 2.",
+    after_help = "Examples:\n  minigrep needle haystack.txt\n  minigrep -n -i 'error|warn' log.txt other.log\n  minigrep -c -v needle haystack.txt\n  minigrep -H needle haystack.txt      # force prefix on a single file
+  minigrep -h needle one.txt two.txt   # force prefixes off
+  minigrep -l needle haystack.txt other.txt
+  printf 'x\\n' | minigrep x\n  minigrep -F 'a.c+' literal.txt\n  minigrep -e -leading-dash file.txt"
 )]
 struct Cli {
     /// Treat PATTERN as a fixed string, not a regex
@@ -53,13 +96,28 @@ struct Cli {
     /// Select lines that do NOT match
     #[arg(short = 'v', long = "invert-match")]
     invert: bool,
-    /// Print 1-based line numbers
+    /// Print 1-based line numbers (ignored with -c/-l)
     #[arg(short = 'n', long = "line-number")]
     line_numbers: bool,
+    /// Print the count of selected lines per input instead of the lines
+    #[arg(short = 'c', long = "count")]
+    count: bool,
+    /// Print just the name of each input that has at least one selected line
+    #[arg(short = 'l', long = "files-with-matches")]
+    list: bool,
+    /// Force filename prefixes on, even for a single file or stdin (lines/count; -l ignores)
+    #[arg(short = 'H', long = "with-filename", overrides_with = "no_filename")]
+    with_filename: bool,
+    /// Force filename prefixes off, even for multiple files/directories (lines/count; -l ignores)
+    #[arg(short = 'h', long = "no-filename", overrides_with = "with_filename")]
+    no_filename: bool,
+    /// Print help
+    #[arg(long = "help", action = clap::ArgAction::Help)]
+    help: Option<bool>,
     /// Pattern (use when it begins with '-'); all positional arguments are then PATHs
     #[arg(short = 'e', long = "regexp", value_name = "PATTERN", allow_hyphen_values = true)]
     regexp: Option<String>,
-    /// PATTERN followed by PATH..., or PATH... when -e is given
+    /// PATTERN followed by optional PATH..., or PATH... when -e is given; no PATH (or '-') reads stdin
     #[arg(value_name = "PATTERN_OR_PATH")]
     args: Vec<OsString>,
 }
@@ -142,8 +200,9 @@ fn clap_reason(error: &clap::Error) -> String {
     reason_excerpt(reason)
 }
 
-/// Missing operands are validated here, not by clap, so the reason can say
-/// which of PATTERN/PATH is absent.
+/// Operand validation is ours, not clap's, so the reason can name what is missing.
+/// PATH is optional: none means one implicit stdin operand (handled by `run`).
+/// `-` is kept as a PATH operand; `run` treats it as stdin.
 fn config_from(cli: Cli) -> Result<RunConfig, UsageError> {
     let mut args = cli.args.into_iter();
     let pattern = match cli.regexp {
@@ -152,18 +211,15 @@ fn config_from(cli: Cli) -> Result<RunConfig, UsageError> {
             Some(first) => first
                 .into_string()
                 .map_err(|_| UsageError::new("PATTERN must be valid UTF-8"))?,
-            None => return Err(UsageError::new("missing PATTERN and PATH")),
+            None => return Err(UsageError::new("missing PATTERN")),
         },
     };
-    let roots: Vec<PathBuf> = args.map(PathBuf::from).collect();
-    if roots.is_empty() {
-        return Err(UsageError::new("missing PATH"));
-    }
-    if roots.iter().any(|root| root.as_os_str() == "-") {
+    if cli.count && cli.list {
         return Err(UsageError::new(
-            "'-' (standard input) is not supported; name a file",
+            "-c/--count and -l/--files-with-matches are mutually exclusive",
         ));
     }
+    let roots: Vec<PathBuf> = args.map(PathBuf::from).collect();
 
     Ok(RunConfig {
         pattern: PatternSpec {
@@ -180,6 +236,21 @@ fn config_from(cli: Cli) -> Result<RunConfig, UsageError> {
             skip_target: true,
         },
         line_numbers: cli.line_numbers,
+        prefix: match (cli.with_filename, cli.no_filename) {
+            (true, false) => PrefixMode::WithFilename,
+            (false, true) => PrefixMode::NoFilename,
+            (false, false) => PrefixMode::Auto,
+            // overrides_with makes the last occurrence win, so both set should not
+            // survive parsing; treat as Auto rather than silently picking one.
+            (true, true) => PrefixMode::Auto,
+        },
+        output: match (cli.count, cli.list) {
+            (false, false) => OutputMode::Lines,
+            (true, false) => OutputMode::Count,
+            (false, true) => OutputMode::FilesWithMatches,
+            // Rejected above; kept total so a future edit cannot silently pick one.
+            (true, true) => unreachable!("mode conflict checked in config_from"),
+        },
         roots,
     })
 }
@@ -246,12 +317,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_operand_reasons_say_what_is_missing() {
-        assert_eq!(reason(&usage(&[])), "missing PATTERN and PATH");
-        assert_eq!(reason(&usage(&["-F"])), "missing PATTERN and PATH");
-        assert_eq!(reason(&usage(&["needle"])), "missing PATH");
-        assert_eq!(reason(&usage(&["-e", "needle"])), "missing PATH");
-        assert_eq!(reason(&usage(&["-n", "-i", "needle"])), "missing PATH");
+    fn missing_pattern_is_the_only_operand_error() {
+        assert_eq!(reason(&usage(&[])), "missing PATTERN");
+        assert_eq!(reason(&usage(&["-F"])), "missing PATTERN");
+        assert_eq!(reason(&usage(&["-n", "-i"])), "missing PATTERN");
+    }
+
+    #[test]
+    fn omitted_path_and_dash_are_accepted_stdin_operands() {
+        for (args, expected) in [
+            (vec!["needle"], vec![]),
+            (vec!["-e", "needle"], vec![]),
+            (vec!["-n", "-i", "needle"], vec![]),
+            (vec!["needle", "-"], vec![PathBuf::from("-")]),
+            (vec!["-e", "needle", "-"], vec![PathBuf::from("-")]),
+            (vec!["needle", "--", "-"], vec![PathBuf::from("-")]),
+            (vec!["needle", "-", "-"], vec![PathBuf::from("-"), PathBuf::from("-")]),
+        ] {
+            match parse(&args) {
+                Ok(Parsed::Run(config)) => assert_eq!(config.roots, expected, "{args:?}"),
+                other => panic!("{args:?}: expected run config, got {}", other.is_ok()),
+            }
+        }
     }
 
     #[test]
@@ -267,14 +354,6 @@ mod tests {
         assert!(!unknown.contains("tip:"), "{unknown}");
         assert!(!unknown.contains("Usage:"), "{unknown}");
         assert!(!unknown.contains("For more information"), "{unknown}");
-    }
-
-    #[test]
-    fn stdin_dash_is_rejected() {
-        assert_eq!(
-            reason(&usage(&["needle", "-"])),
-            "'-' (standard input) is not supported; name a file"
-        );
     }
 
     #[cfg(unix)]
@@ -305,7 +384,7 @@ mod tests {
         render_usage_error(&mut out, &usage(&[])).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            format!("minigrep: missing PATTERN and PATH\n{USAGE_LINE}\n")
+            format!("minigrep: missing PATTERN\n{USAGE_LINE}\n")
         );
     }
 
