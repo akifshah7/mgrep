@@ -5,11 +5,8 @@ edition = "2021"
 rust-version = "1.75"
 
 [dependencies]
-anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-ignore = "=0.4.23"
 regex = "1"
-termcolor = "1"
 walkdir = "2"
 
 [dev-dependencies]
